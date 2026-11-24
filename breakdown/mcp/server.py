@@ -18,6 +18,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from breakdown.api.trees import EngineBusy, guarded, refusal_message
 from breakdown.data_fetch import SliceNotSupported
+from breakdown.engine.model import fit_window_record
 from breakdown.engine.rca import run_rca as _engine_run_rca
 from breakdown.engine.simulate import Assumption, Intervention, ScenarioRequest, run_scenario
 from breakdown.mcp.shaping import (
@@ -440,6 +441,12 @@ async def explain_metric(name: str, tree: Optional[str] = None) -> Dict[str, Any
         # not narrate a step the model never estimated.
         fit_info["interventions"] = list(fit.interventions)
         fit_info["dropped_interventions"] = list(fit.dropped_interventions)
+        # Roadmap S21: the periods the fit trained on, and how many of them
+        # had a value — the number an agent should quote as the evidence
+        # behind this metric's coefficients — plus the sentence naming the
+        # undefined ones, when there were any.
+        fit_info["fit_window"] = fit_window_record(fit)
+        fit_info["unobserved_warnings"] = fit.diagnostics.get("unobserved_warnings")
 
     return round_floats(
         {

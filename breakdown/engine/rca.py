@@ -85,6 +85,7 @@ from breakdown.engine.model import (
     cached_fit_is_usable,
     compute_shapley,
     fit_metric,
+    fit_window_record,
     intervention_indicator,
     seasonal_window_delta,
     trend_at,
@@ -533,6 +534,10 @@ def _node_out(**fields) -> Dict[str, Any]:
         "fit_window": None,
         "seasonality_warnings": None,
         "likelihood_warnings": None,
+        # Roadmap S21: the sentence naming the periods this node's fit had no
+        # value for and whose they were; null on a fully observed fit. The
+        # count is `fit_window.n_observed`.
+        "unobserved_warnings": None,
         # Issue #113: parents this node's fit left out because their column
         # was constant over the fit window, each `{"parent", "reason"}`, or
         # null when nothing was dropped (or nothing was fitted). A constant
@@ -1874,6 +1879,7 @@ def run_rca(
         fit_window = None
         seasonality_warnings = None
         likelihood_warnings = None
+        unobserved_warnings = None
         dropped_parents = None
         interventions_out = None
         dropped_interventions = None
@@ -2200,14 +2206,16 @@ def run_rca(
             # from the rule that set `fit_end`, not from the fit's surviving
             # columns: an intervention that extended the window and was then
             # dropped still extended it.
+            #
+            # Roadmap S21: `n_observed` and `unobserved` say how many of those
+            # periods had a value, and which did not (`fit_window_record`).
             fit_window = {
-                "start": str(fit.dates[0].date()),
-                "end": str(fit.dates[-1].date()),
-                "n_periods": int(len(fit.dates)),
+                **fit_window_record(fit),
                 "extended_for": _fit_extension(defn, grain, analysis_start, snapped_an)[1],
             }
             seasonality_warnings = fit.diagnostics.get("seasonality_warnings")
             likelihood_warnings = fit.diagnostics.get("likelihood_warnings")
+            unobserved_warnings = fit.diagnostics.get("unobserved_warnings")
             # The coefficient axis is the fit's own parent list, not the
             # DAG's: a parent constant over the fit window was dropped from
             # the design matrix (issue #113), and reading `beta_raw` against
@@ -2559,6 +2567,7 @@ def run_rca(
             fit_window=fit_window,
             seasonality_warnings=seasonality_warnings,
             likelihood_warnings=likelihood_warnings,
+            unobserved_warnings=unobserved_warnings,
             dropped_parents=dropped_parents,
             interventions=interventions_out,
             dropped_interventions=dropped_interventions,

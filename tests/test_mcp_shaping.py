@@ -683,6 +683,32 @@ def test_compact_rca_carries_dropped_parents_and_the_guide_names_them():
     assert "`unexplained`" in addendum
 
 
+def test_compact_rca_carries_the_observed_count_only_when_periods_were_undefined():
+    """Roadmap S21. A fit through undefined periods is a fit on fewer
+    observations than its window has periods, and the agent must quote the
+    observed count. Carried, with the guide's sentence, only on such a node:
+    an equal pair costs tokens on every node and says nothing."""
+    result = _rca_fixture()
+    node = result["nodes"]["revenue"]
+    node["fit_window"] = {
+        "start": "2024-01-01",
+        "end": "2024-02-15",
+        "n_periods": 46,
+        "n_observed": 46,
+    }
+    assert compact_rca(result)["nodes"]["revenue"].get("fit_observed_periods") is None
+    assert rca_how_to_read(result) == RCA_HOW_TO_READ
+
+    node["fit_window"]["n_observed"] = 40
+    node["unobserved_warnings"] = ["'revenue' was fitted on 40 observed of 46 day periods ..."]
+    out = compact_rca(result)["nodes"]["revenue"]
+    assert out["fit_periods"] == 46 and out["fit_observed_periods"] == 40
+    assert out["unobserved_warnings"] == node["unobserved_warnings"]
+    addendum = rca_how_to_read(result)[len(RCA_HOW_TO_READ) :]
+    assert "`revenue` was fitted on 40 observed of 46 periods" in addendum
+    assert "neither imputed nor dropped" in addendum
+
+
 # The slice payload's top-level keys that need no reading rule: identity
 # (`metric`, `dimension`, `grain`, `kind`), the headline numbers and the rows
 # themselves, and three the guide covers another way (`caveats` is prose;

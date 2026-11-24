@@ -567,3 +567,63 @@ def test_masked_kalman_and_masked_explicit_latent_sample_the_same_posterior(
     for fit in (new, old):
         assert fit.diagnostics["ppc_status"] != "unavailable"
         assert fit.ppc_band["reason"] is None
+
+
+@pytest.mark.slow
+def test_rca_and_whatif_run_through_a_tree_with_dark_weeks():
+    """End to end: the gappy rate is a fitted node *and* the parent of a
+    fitted node. Both are attributed (status `ok`, not `fit_failed`), each
+    says how many weeks it observed and whose gap the rest were, and nothing
+    non-finite reaches the payload — RCA or what-if (rule 3)."""
+    from breakdown.engine.rca import run_rca
+    from breakdown.engine.simulate import ScenarioRequest, run_scenario
+    from breakdown.mcp.shaping import compact_rca, rca_how_to_read
+
+    dag, data, dark = _meridian_world(quiet_tail=20)
+    weeks = pd.date_range("2024-01-01", periods=len(dark), freq="W-MON")
+    ref = (str(weeks[-16].date()), str((weeks[-9] + pd.Timedelta(days=6)).date()))
+    an = (str(weeks[-8].date()), str((weeks[-1] + pd.Timedelta(days=6)).date()))
+
+    result = run_rca(
+        dag,
+        data,
+        {},
+        "bookings",
+        analysis_start=an[0],
+        analysis_end=an[1],
+        reference_start=ref[0],
+        reference_end=ref[1],
+        draws=300,
+    )
+    json.dumps(result, allow_nan=False)
+    n_dark_fit = int(dark[: len(dark) - 8].sum())  # the fit ends at the analysis window
+
+    cycle = result["nodes"]["sales_cycle_days"]
+    assert cycle["status"] == "ok", cycle["status_reason"]
+    fw = cycle["fit_window"]
+    assert fw["n_periods"] - fw["n_observed"] == n_dark_fit > 0
+    assert fw["unobserved"]["by_series"] == {"sales_cycle_days": n_dark_fit}
+    assert cycle["unobserved_warnings"]
+
+    bookings = result["nodes"]["bookings"]
+    assert bookings["status"] == "ok", bookings["status_reason"]
+    # The child's own series is complete; its periods are unobserved because
+    # the parent its regression needs had no value there — and it says so.
+    assert bookings["fit_window"]["unobserved"]["by_series"] == {"sales_cycle_days": n_dark_fit}
+    assert [c["parent"] for c in bookings["contributions"]] == ["sales_cycle_days"]
+
+    out = compact_rca(result)
+    assert out["nodes"]["bookings"]["fit_observed_periods"] == fw["n_observed"]
+    assert "fitted on" in rca_how_to_read(result).split(RCA_GUIDE_END)[-1]
+
+    scenario = ScenarioRequest(
+        baseline_start=ref[0],
+        baseline_end=ref[1],
+        interventions=[{"metric": "deal_size", "mode": "pct", "value": 10.0}],
+    )
+    sim = run_scenario(dag, data, {}, scenario, draws=300)
+    json.dumps(sim, allow_nan=False)
+    assert sim["nodes"]["bookings"]["status"] == "affected"
+
+
+RCA_GUIDE_END = "interval: never add it to `ci_95` or narrate it as one."
