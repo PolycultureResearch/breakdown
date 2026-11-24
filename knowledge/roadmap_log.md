@@ -792,11 +792,86 @@ Mean z does not move (0.34 to 1.00 on the six positive ones), so `|z| > 2` on th
 
 ## S21
 
-**Status at compression:** ○
+**Status at compression:** ○ · **Closed:** ✅ 2026-11-24 (account below)
 
 **Fit a node with undefined periods by masking the likelihood, not refusing it** — **optional; build it when a real tree needs it, not before.** [1.11](#horizon-1--prove-it-a-trustworthy-reproducible-rca) settled the undefined-rate policies and chose *refusal* at the fit: a node with any undefined period reports `fit_failed`, naming the periods. The argument for that choice is sound and worth keeping — imputing fabricates an observation, and dropping the row re-dates every later period, which is the defect roadmap 1.1's gap-free spine check exists to prevent. But there is a third option it does not take. **Missing observations are the case a state-space model is built for**: the latent trend keeps a state at every `t` and the likelihood is simply not conditioned on the periods that have no value — mechanically `pm.Normal(..., mu=mu[mask], observed=y[mask])`, with the trend, seasonality and regressors untouched. The node keeps its posterior instead of losing it, and the uncertainty at an unobserved period widens on its own, which is the honest answer rather than a stated one. **Why it is optional rather than scheduled:** the refusal degrades gracefully today — `fit_failed` reports the node's own gap and the other 17 of 19 nodes in scope still answer — so nothing is *wrong*, only unavailable, which is the S-track bar rather than the C-track one. It costs a real posterior only on nodes that are both probabilistic *and* have undefined periods, and no shipped tree has one: White Cube's `churn_arpu` is a rate with no probabilistic parents. The trigger to build it is a client tree where a fitted node has genuine gaps — a quiet flow denominator on a learned edge — at which point the node is silently unavailable rather than merely refused. Two things to settle first if it is taken up: whether `fit_quality` must carry the observed-period count (a fit on 60 of 100 periods is not a fit on 100), and whether `MIN_FIT_PERIODS` counts observed periods or spine periods — it should be observed, or the floor is not the floor
 
 **Why:** The alternative to a posterior is no posterior, and this project's own position is that withholding is honest — so this is not a correctness gap and does not belong in Horizon 0. It is here because the *capability* is one the model already has and is not using: a Kalman-style latent trend handles a missing observation natively, and refusing the whole fit over one dark week spends a node's entire posterior to avoid a problem the model structure solves. Cheap to try (the mask is a few lines), easy to measure against the refusal on the same tree, and reversible
+
+**Shipped 2026-11-24.** The trigger the row named arrived: fake_companies'
+Meridian (B2B) tree has `sales_cycle_days`, the mean cycle of the deals closed
+that week, which has no value in a week with no closes. The tree was re-wired
+so no fitted node depends on it, and this was built against synthetic worlds
+of the same shape.
+
+*The mechanism.* An undefined period is a missing observation. The row stays,
+nothing is imputed, and the likelihood skips it. Under NUTS (S25's marginalized
+path) both Kalman filters, the local level and S8's local linear trend, predict
+without updating at an unobserved period. The gain is zero, the level carries
+forward, its variance grows, and the period adds nothing to the
+log-likelihood. That is the exact marginal likelihood of the observed periods,
+and `tests/test_undefined_periods.py` checks it against the dense Gaussian with
+those rows removed, for both filters, with leading and trailing dark runs. The
+state draws use the missing-observation recursions: FFBS keeps the predicted
+moments as the filtered ones, and the Durbin–Koopman simulation smoother sets
+the innovation to zero and `rho <- T' rho`. Both are checked against the dense
+conditional. Under ADVI and S20's declared likelihoods the explicit latent's
+likelihood is indexed to the observed periods (`mu[obs]`, `y[obs]`). The two
+computations agree within four Monte-Carlo standard errors on every sampled
+parameter and on the level at an observed period, inside a dark run and at an
+unobserved last period. That holds for both trend kinds, on a world with gaps
+in the target and in the parent. A fit with nothing unobserved runs exactly
+the pre-S21 graph (`mask = None`).
+
+*The two questions the row set.* `MIN_FIT_PERIODS` counts observed periods
+(`_enforce_fit_length(..., n_unobserved=)`), and the refusal says how many
+periods had no value. The observed count rides every fit as
+`diagnostics.n_observed` and `n_periods`, and every `fit_window` (RCA node,
+`GET /metrics/{name}`, MCP `explain_metric`) as `n_observed`. When anything
+was skipped there is also an `unobserved` block (count, share, `by_series`,
+the first 20 dates) and an `unobserved_warnings` sentence. MCP adds
+`fit_observed_periods` and a per-node `how_to_read` line only when the count
+differs. The UI prints "fitted on 84 observed of 110 weeks" on the RCA node,
+the export and the Metric tab, and the PPC chart draws gaps. It does **not**
+move `fit_quality`. A fit through dark periods is a correct fit that is
+honestly less sure there, which is the argument collinearity already made.
+
+*Three judgements the row did not settle.* **Parents.** A parent undefined at
+a period, read at its lag, makes the child's period unobserved too. The
+regression `y = … + βx` has no value where `x` has none. Refusing would cost
+the child its posterior for a gap in another series, and filling `x` would
+invent a regressor value (rule 1). `by_series` names whose gap each was. The
+attribution windows still refuse an undefined parent period (C29): the fit runs
+through the gap, but `β × Δparent` over a window has no value there. **A cap
+at half.** On a planted world (120 daily periods, 12 seeds per share, NUTS),
+with undefined periods placed at random and, separately, concentrated where
+the level was low, the coefficient's 95% interval covered the planted value in
+10–11 of 12 fits at every share from 0% to 60% (10 of 12 fully observed). It
+showed no bias beyond 0.02, and its width grew from 0.28 to 0.35. At 75% it
+covered 10 and 9 of 12, width 0.41, with divergences rising. So the posterior
+stays honest past the line, and the cap is not statistical. It is where the
+question changes: most of the level is interpolated, the RCA trend delta reads
+it, and a series undefined in most periods at its grain is a sparser series
+than that grain. The refusal names a coarser grain as the remedy, and the
+number matches `_MEAN_SCALED_MAX_ZERO_SHARE`'s reasoning. **Infinity.** `±inf`
+is refused by name rather than treated as undefined. It is a value the source
+computed wrongly, and masking it would pass a defect off as a fact.
+
+*Measured.* On the planted weekly world (110 weeks, closes ~ Poisson(1.4), 26
+weeks with none), `sales_cycle_days` regressed on `deal_size` came back
+β = 0.85 [0.72, 1.00] against a planted 0.8, 0 divergences, R̂ 1.01, PPC ok, in
+5.8s. Before S21 that node was `fit_failed`. Its child `bookings`, whose own
+series is complete, was refused too, because its parent was undefined. It now
+fits on the same 84 weeks (β = −1.99 [−2.14, −1.84] against −2.0) and names
+`sales_cycle_days` as the source of its 26 unobserved weeks.
+
+*What it leaves.* The PPC's `resid_acf1` pairs neighbouring *observed*
+periods, which can straddle a gap. The replicates are scored the same way, so
+it stays a valid check of a slightly different statistic, and
+`docs/model.md` says so. A rate node's trend component averages the level over
+all of a window's periods while its baseline is `Σnum/Σden` over the defined
+ones. That is a small mismatch on a mostly-dark window, and it is documented
+rather than changed.
 
 
 ## S22
