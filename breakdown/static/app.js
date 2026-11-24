@@ -3039,13 +3039,34 @@ async function renderPpcBand(name, data) {
   // visible gap rather than a straight line bridged across it.
   const line = (y, color, width, dash) =>
     ({ x, y, mode: "lines", connectgaps: false, line: { color, width, dash }, hoverinfo: "skip", showlegend: false });
+  // Runs of consecutive periods where both edges exist, each traced along the
+  // lower edge and back along the upper one; a null between runs makes them
+  // separate shapes. On a fully observed fit this is one polygon, the same
+  // area `tonexty` filled.
+  const bandPolygon = (lo, hi, fillcolor) => {
+    const px = [];
+    const py = [];
+    let i = 0;
+    while (i < x.length) {
+      if (lo[i] === null || hi[i] === null) { i += 1; continue; }
+      let j = i;
+      while (j + 1 < x.length && lo[j + 1] !== null && hi[j + 1] !== null) j += 1;
+      for (let k = i; k <= j; k += 1) { px.push(x[k]); py.push(lo[k]); }
+      for (let k = j; k >= i; k -= 1) { px.push(x[k]); py.push(hi[k]); }
+      px.push(null); py.push(null);
+      i = j + 1;
+    }
+    return { x: px, y: py, mode: "lines", fill: "toself", fillcolor, line: { width: 0 }, hoverinfo: "skip", showlegend: false };
+  };
 
   const traces = [
-    // Lower edges first: `tonexty` fills to the immediately preceding trace.
-    line(rep.lo95, COL.source, 0),
-    { ...line(rep.hi95, COL.source, 0), fill: "tonexty", fillcolor: withAlpha(COL.source, 0.35) },
-    line(rep.lo50, COL.source, 0),
-    { ...line(rep.hi50, COL.source, 0), fill: "tonexty", fillcolor: withAlpha(COL.source, 0.62) },
+    // Each band is one closed polygon per run of observed periods (`toself`),
+    // not `tonexty` between two lines. With an undefined period in the band
+    // (S21, null there), `tonexty` bridged the gap with wedges joining
+    // unrelated runs — a band drawn where the check compared nothing, seen in
+    // the UI before this was changed.
+    bandPolygon(rep.lo95, rep.hi95, withAlpha(COL.source, 0.35)),
+    bandPolygon(rep.lo50, rep.hi50, withAlpha(COL.source, 0.62)),
     line(rep.median, withAlpha(COL.text2, 0.7), 1, "dot"),
     {
       x,
