@@ -889,6 +889,8 @@ def test_world_9_learn_from_window_identifies_the_step_from_its_own_periods():
         "start": "2024-01-01",
         "end": AN[1],
         "n_periods": N,
+        "n_observed": N,
+        "unobserved": None,
         "extended_for": ["flip"],
     }
     (iv,) = node["interventions"]
