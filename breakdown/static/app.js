@@ -1111,9 +1111,7 @@ function buildRcaReportHtml(res, treePng, stripPng) {
     // with no way to see what the fit was made of. It is the most
     // decision-relevant fact on such a node, and a static report is precisely
     // where the reader cannot hover for it.
-    if (node.fit_window) {
-      bits.push(`fitted on ${node.fit_window.n_periods} ${node.grain}s (${node.fit_window.start} → ${node.fit_window.end})`);
-    }
+    if (node.fit_window) bits.push(fitWindowText(node.fit_window, node.grain));
     if (node.grain && node.grain !== "day" && node.effective_windows) {
       const ew = node.effective_windows;
       bits.push(`${node.grain} grain, snapped to ${ew.reference.n_periods}+${ew.analysis.n_periods} whole ${node.grain}s`);
@@ -1137,6 +1135,7 @@ function buildRcaReportHtml(res, treePng, stripPng) {
     if (pn2) bits.push(`${pn2.text}${ppcStatText(node)}`);
     if (nodeWarningChip(node, "seasonality_warnings")) bits.push(nodeWarningChip(node, "seasonality_warnings"));
     if (nodeWarningChip(node, "likelihood_warnings")) bits.push(nodeWarningChip(node, "likelihood_warnings"));
+    if (nodeWarningChip(node, "unobserved_warnings")) bits.push(nodeWarningChip(node, "unobserved_warnings"));
     // Issue #113: which parents this node's table does not have a row for,
     // and that the absence is an exclusion rather than a zero.
     const dn2 = droppedParentsNote(node);
@@ -1177,6 +1176,8 @@ function buildRcaReportHtml(res, treePng, stripPng) {
     }
     (node.seasonality_warnings || []).forEach((w) => out.push(esc(w)));
     (node.likelihood_warnings || []).forEach((w) => out.push(esc(w)));
+    // Roadmap S21, in full: which periods this node's fit had no value for.
+    (node.unobserved_warnings || []).forEach((w) => out.push(esc(w)));
     // Issue #113, in full: the table below has a labelled row for the dropped
     // parent, and this is the sentence that says why that row is not a zero.
     const dnFull = droppedParentsNote(node);
@@ -2805,6 +2806,11 @@ function renderPosterior(name, data) {
   const ppcWarningHtml = ((data.diagnostics && data.diagnostics.ppc_warnings) || [])
     .map((w) => `<p class="sign-warning">⚠ ${esc(w)}</p>`)
     .join("");
+  // Roadmap S21: a fit through undefined periods says which, and that every
+  // interval above rests on the observed ones.
+  const unobservedWarningHtml = ((data.diagnostics && data.diagnostics.unobserved_warnings) || [])
+    .map((w) => `<p class="sign-warning">⚠ ${esc(w)}</p>`)
+    .join("");
 
   // Issue #113, under the same table for the same reason: the dim row above
   // says a parent was not fitted; this says why that is not a zero.
@@ -2847,6 +2853,10 @@ function renderPosterior(name, data) {
   if (typeof dx.min_ess_bulk === "number" && Number.isFinite(dx.min_ess_bulk)) {
     bits.push(`min ESS ${Math.round(dx.min_ess_bulk).toLocaleString()}`);
   }
+  // Roadmap S21: the count every number above rests on, when it is not every
+  // period. The words are `observedDiagBit`'s, in disclosures.js.
+  const obsBit = observedDiagBit(dx);
+  if (obsBit) bits.push(`<span class="warn" title="${esc(obsBit.title)}">${esc(obsBit.text)}</span>`);
   // PSIS k̂ (roadmap S2), the one diagnostic here that measures the
   // approximation rather than the sampler. It belongs beside R̂/ESS because it
   // answers the question those cannot: R̂ says the chains agree, k̂ says how far
@@ -2933,6 +2943,7 @@ function renderPosterior(name, data) {
     ${signWarningHtml}
     ${collinWarningHtml}
     ${ppcWarningHtml}
+    ${unobservedWarningHtml}
     ${droppedWarningHtml}${droppedIvWarningHtml}
     ${diag}
     <details>
@@ -3024,8 +3035,10 @@ async function renderPpcBand(name, data) {
   const custom = band.observed.map((v, i) => [fmt(v), fmt(rep.lo95[i]), fmt(rep.hi95[i])]);
   const outsideSet = new Set(band.outside || []);
 
+  // `connectgaps: false` so an undefined period (S21, null in the band) is a
+  // visible gap rather than a straight line bridged across it.
   const line = (y, color, width, dash) =>
-    ({ x, y, mode: "lines", line: { color, width, dash }, hoverinfo: "skip", showlegend: false });
+    ({ x, y, mode: "lines", connectgaps: false, line: { color, width, dash }, hoverinfo: "skip", showlegend: false });
 
   const traces = [
     // Lower edges first: `tonexty` fills to the immediately preceding trace.
@@ -3116,6 +3129,11 @@ async function renderPpcBand(name, data) {
   );
 
   const n = band.n_periods;
+  // Roadmap S21: the periods with no value are gaps in both the line and the
+  // band (null in the payload), and the share outside is over the observed
+  // ones — an undefined period was compared with nothing.
+  const nObs = typeof band.n_observed === "number" ? band.n_observed : n;
+  const nUnobs = (band.unobserved || []).length;
   const out = (band.outside || []).length;
   // What the line *is*. A formula node fits `observed - formula(parents)`, so
   // its band is a band of the residual and shares neither units nor zero
@@ -3141,8 +3159,13 @@ async function renderPpcBand(name, data) {
     + `${band.n_draws.toLocaleString()} series simulated from this node's posterior, against the `
     + `${n.toLocaleString()} period${n === 1 ? "" : "s"} it was fitted on `
     + `(${esc(x[0])} → ${esc(x[x.length - 1])}). The line is ${what}. `
-    + `<strong>${out.toLocaleString()}</strong> of ${n.toLocaleString()} periods `
-    + `(${((out / Math.max(n, 1)) * 100).toFixed(1)}%) fall outside the 95% band. `
+    + (nUnobs
+      ? `${nUnobs.toLocaleString()} of those periods are undefined — no value existed there, `
+        + `so the model carried its level through them and the check compared nothing; they are `
+        + `the gaps in the line and the band. `
+      : "")
+    + `<strong>${out.toLocaleString()}</strong> of ${nObs.toLocaleString()} ${nUnobs ? "observed " : ""}periods `
+    + `(${((out / Math.max(nObs, 1)) * 100).toFixed(1)}%) fall outside the 95% band. `
     // The reference rate, and deliberately no claim about which side of it
     // *this* node landed on. An earlier draft said "and fewer than that here",
     // which is false on the demo's `trials_started` (5.6%) — a sentence the
@@ -3935,10 +3958,13 @@ function renderRcaTab() {
       // surfacing it here is what keeps it from being confused with the
       // reference window.
       const fitNote = node.fit_window
-        ? ` · fitted on ${node.fit_window.n_periods} ${esc(node.grain)}s (${esc(node.fit_window.start)} → ${esc(node.fit_window.end)})`
+        ? ` · ${esc(fitWindowText(node.fit_window, node.grain))}`
         : "";
       const seasNote = warningChip("seasonality_warnings");
       const zeroNote = warningChip("likelihood_warnings");
+      // Roadmap S21: the sentence (on hover) names the undefined periods and
+      // whose they were; `fitNote` above already carries the count.
+      const unobservedNote = warningChip("unobserved_warnings");
       // Issue #113: a parent the fit left out. The chip names it; the table
       // below keeps a labelled row for it, so its absence from the
       // contributions cannot read as "contributed nothing".
@@ -4054,7 +4080,7 @@ function renderRcaTab() {
       }
       return `
         <div class="attr-block">
-          <h4>${esc(name)} <span class="method">· ${method}${fitNote}${snapNote}${ciNote}${fitNote2}${khatFlag}${signNote}${collinNote}${ppcNoteHtml}${seasNote}${zeroNote}${droppedNote}${interventionNote}${droppedIvNote}${rangeChips}</span></h4>
+          <h4>${esc(name)} <span class="method">· ${method}${fitNote}${snapNote}${ciNote}${fitNote2}${khatFlag}${signNote}${collinNote}${ppcNoteHtml}${seasNote}${zeroNote}${unobservedNote}${droppedNote}${interventionNote}${droppedIvNote}${rangeChips}</span></h4>
           ${rangeLines}
           <table class="data-table">
             ${header}
