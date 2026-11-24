@@ -748,8 +748,9 @@ def _check_contiguous(frame: pd.DataFrame, grain: str, names: list) -> None:
     hole and nothing here fires: `t`, the lag shifts and the bootstrap blocks
     all stay aligned to the calendar. That is the stated policy and the reason
     undefined periods are represented in place rather than dropped — the fit
-    refuses such a window (`_validate_columns`) and window aggregates exclude
-    the period (`rate_window_value`), which costs one period's information;
+    treats the period as a missing observation (roadmap S21,
+    `_observation_mask`) and window aggregates exclude it
+    (`rate_window_value`), which costs one period's information;
     deleting the row would instead move every date after it.
     """
     dates = pd.DatetimeIndex(frame["date"])

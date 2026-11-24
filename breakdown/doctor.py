@@ -1348,14 +1348,21 @@ def check_fit_readiness(
             df = fetcher.fetch_metric(
                 query_name, start_date, end_date, grain=m.grain, kind=m.kind, **sparse_kw(m.sparse)
             )
-            n = len(df)
+            # Roadmap S21: the fit's floor counts *observed* periods, so this
+            # does too. An undefined rate period keeps its row and is fitted
+            # through, but it is not one of the ten.
+            values = df.drop(columns=["date"], errors="ignore")
+            n = int(values.notna().all(axis=1).sum()) if values.shape[1] else len(df)
+            n_undefined = len(df) - n
         except Exception as e:
             lines.append(f"{m.name}: fetch failed ({e})")
             short.append(m.name)
             continue
         ready = n >= MIN_FIT_PERIODS
+        undefined_note = f" ({n_undefined} more undefined)" if n_undefined else ""
         lines.append(
-            f"{m.name}: {n}/{MIN_FIT_PERIODS} whole {m.grain} periods{'' if ready else ' — not fittable yet'}"
+            f"{m.name}: {n}/{MIN_FIT_PERIODS} whole {m.grain} periods{undefined_note}"
+            f"{'' if ready else ' — not fittable yet'}"
         )
         if not ready:
             short.append(m.name)

@@ -50,7 +50,8 @@ lets the rest of the tree through, with the reason in `status_reason`:
   recent whole period that would work;
 - `"fit_failed"` — the node's own BSTS fit raised (the node's own series, or
   every one of its parents, held flat for the whole fit window and cannot be
-  normalized; an undefined period inside the fit window). A single constant
+  normalized; a fit window more than half undefined, or with fewer observed
+  periods than the floor — roadmap S21 fits through fewer). A single constant
   parent no longer fails the node: since issue #113 it is dropped from the
   fit and named on the node's `dropped_parents`, and the attribution runs
   on the parents that varied;
@@ -1682,7 +1683,8 @@ def run_rca(
     # elsewhere in the loop still surface. (A single constant *parent* no
     # longer reaches here at all: `fit_metric` drops it and fits on the rest,
     # issue #113. What still raises is the node's own series held flat, every
-    # parent held flat, or an undefined period inside the window.)
+    # parent held flat, or a window too undefined to fit through — roadmap
+    # S21's share cap and observed-period floor.)
     #
     # `inference_method` reaches `fit_metric` unchanged — this path never
     # substitutes a sampler for the one it was asked for, in either direction.
