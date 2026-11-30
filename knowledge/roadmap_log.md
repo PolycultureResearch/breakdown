@@ -739,6 +739,26 @@ or two of account, the account goes in this file under the row's ID.
 **Why:** The thin-panel case: one product cycle a year and five editions of history ever is not a pathology, it is festivals, conferences, annual enrollment, agriculture and elections. **Deliberately not a reopening of [S15](#statistical-rigor-s--a-standing-workstream)'s rejected pooling**, and the distinction is the whole argument: S15 declined to pool `beta_raw` *across a node's parents*, because parents are heterogeneous quantities in different units with no substantive reason to share a mean. Pooling one node's *own* coefficient across repeated instances of the same cycle has exactly the justification S15 found missing — the instances are the same quantity measured again. Raised by Northern Nights (2026-08-11)
 
 
+## S8
+
+**Status:** ✅ shipped 2026-11-24
+
+**Local linear trend as an opt-in.** A node declares `trend: {kind: local_linear}`, and the trend gets a slope state beside the level: `trend[t] = trend[t−1] + slope[t−1] + η[t]`, `slope[t] = slope[t−1] + ζ[t]`, with `σ_slope ~ HalfNormal(0.001)` by default (`trend.slope_sigma`; `0` means a fixed drift). Level and slope are both integrated out in the Kalman filter that S25 built for the level, and recovered per draw with a simulation smoother (Durbin & Koopman) rather than forward-filtering backward-sampling, whose 2×2 prediction covariance is singular under fixed drift and at the first periods of a draw with a tiny `σ_trend`. The ADVI opt-in carries the slope as an explicit, non-centered latent, like the level. A node with a non-Gaussian `likelihood` (S20) keeps the explicit latent for both states. The local level stays the default.
+
+*Measured* on White Cube's null calibration ([`innovation_rca_design.md`](innovation_rca_design.md) §6.2: 32 clean weekly windows per node, 7- and 28-day horizons, level against the default slope, a fixed drift and a looser slope):
+
+- **The growing stock is fixed.** `active_subscriptions`' mean `z` went from 1.31 to 0.20 at 7 days and from 2.25 to 0.02 at 28, and its predictive interval got four times narrower, because the level no longer has to absorb growth as noise.
+- **Parentless flows lose a third to a half of their upward bias**, not all of it (every one still positive). A looser slope takes off more on five of six.
+- **Fixed drift is worse than the default** on the stock (1.43 at 28 days), since one constant slope lags the recent one.
+- **The slope is wrong on rates.** `customer_churn_rate` went from 0.10 to −0.31 at 7 days and from 0.36 to −0.69 at 28: past drift is extrapolated into a window where it does not continue.
+- **Learned coefficients barely move** (no interval that excluded zero stopped doing so), and **every planted root still scores**; a slope costs the ramp a little evidence at 28 days and does not hide it.
+- **Cost:** two to three times the fit time (about 3 s → 7.5 s on a week-grain node, 10 s → 29 s on day-grain `sessions`).
+
+*What that decided.* Opt-in, not a default and not a role rule. A rule of "slope on parentless flows and stocks" was measured too (§6.3, together with S20's likelihoods): the slope moves the bias, the likelihood moves the spread, and the two add. One tree is not enough to change every user's default, so that decision stays open. The identifiability worry (a slope crediting itself with growth a parent would otherwise explain) had only a weak test, since this tree has no week-grain child of a smoothly growing parent; `docs/model.md` limitation 3 carries the caution.
+
+**Why:** A node with genuine momentum was modeled as a level that happened to move, which pushed momentum onto the parents and biased the "versus expected" forecast upward on every growing source metric.
+
+
 ## S20
 
 **Status at compression:** ○
@@ -1168,3 +1188,23 @@ still valid inside it) is S14, S16 and S5, all still open.
 *Not fixed.* A seeded fit can still differ slightly between a cold and a warm cache (one seasonal node: `alpha` 0.0518 cold, 0.0532 warm and stable thereafter, on the 2.38.3 lock). That is a different, upstream effect, floating-point reassociation in cached code, and is inside Monte-Carlo error.
 
 *Checked afterwards.* The S20 null run's Gaussian arm, which had used the shared cache, was rerun on a private one: 145 of 352 rows compared before the run was stopped for machine load, largest difference in `z` 0.004, no PPC status changed.
+
+## C66
+
+**Status at compression:** ✅ shipped 2026-11-23
+
+**A stock fetched at a coarse grain was added up over each period.** Reported 2026-11-23 by two agents reading the code, then reproduced before anything was changed.
+
+*Mechanism.* `kind` decides aggregation in exactly one place, `grains.resample_up`, which runs when breakdown resamples a finer parent up to a child. A node's *own* series is asked of the provider at the node's grain, and the provider folds the source's rows by the measure's aggregation. `dbt`/`duckdb` compile `SUM(measure)` grouped by `DATE_TRUNC(week)`; `local` runs `mf query --group-by metric_time__week`, which applies the measure's `agg`. `dbt_sql` already refused `agg: last` ("summing or averaging snapshots across a period is a different number entirely"), and nothing compared a `kind: stock` node against an `agg: sum` binding.
+
+*Reproduced.* Through the `duckdb` provider, a daily MRR snapshot of 1000..1027 bound as a week stock with `agg: sum` loaded as 7021, 7070, 7119, 7168 — the weekly sums, with no log line. Through MetricFlow on the White Cube dataset, `mrr` (a `sum` measure, "as-of each day") returned 186,383 for the week of 2025-06-02 against 26,946 on its last day. The mock is not affected (it generates on the node's own spine), nor is `warehouse` (the author's SQL returns the finished series; the docs now say a stock's SQL returns the period-end level).
+
+*Audit.* No bundled or hosted tree was affected. `knowledge/b2b_mrr_tree.yml` is mock; `cold_start_tree.yml` fetches nothing; the hosted White Cube demo's one coarse stock, `active_subscriptions`, is a `count_distinct` (1,590 for that week against 1,581 on its last day — distinct during the week, which the node's description already says). In the fake_companies scenario trees, Meridian's weekly `open_deals` and `open_pipeline_value` are `sum` measures over a daily deal-day table and read 7.2–8.1x their week-end level; Bristlecone's `trade_inventory_build` is a cumulative metric, which breakdown cannot verify and now names.
+
+*Fix.* One table, `grains.STOCK_PERIOD_FOLDS`, says which aggregations a stock may be folded by (`last`, and `count_distinct`, which counts each entity once however many snapshots it appears in) and why each other one is not the level; `grains.stock_period_refusal` applies it when the source grain is finer than the node's. `loading.STOCK_FOLD_SOURCES` says per provider how the fold is known: from the binding (`duckdb`, `dbt`; the new `BindingSpec.time_grain`, default `day`, filled by the bridge from the manifest's `time_granularity`), from the semantic manifest (`local`; `non_additive_dimension` with `window_choice: max` is a closing snapshot, a derived metric folds as its worst input), or not at all (`cloud`, and `local` without its manifest on disk). `fetch_all_metrics` refuses before its first fetch, and `breakdown check` and `doctor` call the same function.
+
+*Why unverifiable warns rather than refuses.* Refusing every coarse stock breakdown cannot see would refuse dbt Cloud trees and snapshot-served deployments wholesale — the hosted demo ships no dbt project — including the correct ones (a distinct count, a semi-additive measure), and the only remedy on offer, moving the node to day grain, changes what those metrics mean. Rule 1 allows a warning that names what could not be checked; it fires on every load and on `check`.
+
+*Found with it.* `dbt_manifest.Measure` did not model the classic spec's `non_additive_dimension` (only the new spec's copy on `metric_aggregation_params`), so the bridge bound a classic-spec balance measure as a plain `sum`. It is now modelled, and skipped by the bridge for the reason the new-spec copy already was.
+
+*Not built.* `agg: last` — a per-period last-snapshot window in the generated SQL — which would make the refusal's job a third remedy. Verifying a declared `time_grain` against the data (one distinct date per period per `grain_key`) belongs in `doctor`, and dbt Cloud's metadata API exposes each metric's measure aggregation, which would make `cloud` exact.
