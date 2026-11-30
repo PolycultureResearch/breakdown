@@ -86,6 +86,17 @@ The _what_ and _why_ behind shipped features (the _how_ lives in the code and in
   data-health preflight, and the roadmap changes it proposes (not applied).
   Prototype and results on the four planted White Cube anomalies:
   [`benchmarks/innovation_score.py`](benchmarks/innovation_score.py).
+- [`time_and_correlated_causes_design.md`](time_and_correlated_causes_design.md)
+  — **design, nothing built** (2026-11-30): the companion to innovation RCA
+  for two problems the Meridian `legal_backlog` case exposed. Time: a stock's
+  gap is a kernel over its flows, so a declared accumulation identity
+  (`stock[t] = stock[t−1] + inflows − outflows`, or with an exit rate) with
+  momentum as a component and Shapley over paths; Little's law and why mean
+  age lags and flips sign; onset posteriors from one-step prediction errors;
+  window diagnostics. Correlated causes: chains versus hidden common causes,
+  cause groups with Owen-value totals. Context for the narrator, a phased
+  plan with acceptance tests on the fake_companies worlds, open questions, and
+  proposed roadmap rows (not applied).
 - [`step_change_design.md`](step_change_design.md) — **designed, not built**
   (roadmap S24): a declared step/pulse term for known, dated interventions
   (price flips, on-sale days, campaigns). Separates a step in the fit history —
