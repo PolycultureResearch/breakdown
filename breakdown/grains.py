@@ -267,9 +267,9 @@ def default_reference_window(
         if floor > d0:
             raise ValueError(
                 f"There is not enough history before {an_s.date()} for this "
-                f"target's lags: the loaded data starts at {d0.date()}, but the "
+                f"target's lags (or an accumulating stock's opening level): the loaded data starts at {d0.date()}, but the "
                 f"earliest reference period every node in scope can read is "
-                f"{floor.date()} — a lagged parent is read from whole periods "
+                f"{floor.date()} — a lagged parent, or the level an accumulating stock is replayed from, is read from whole periods "
                 f"before the window it explains. Load more history (an earlier "
                 f"--start-date) or start the analysis window later."
             )
