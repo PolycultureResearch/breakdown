@@ -427,6 +427,7 @@ Each metric entry supports the following fields:
 | `description` | string | Optional human-readable description |
 | `parents` | list | Names of metrics that causally influence this one |
 | `formula` | string | Arithmetic expression over parent names (e.g., `"order_count * average_order_value"`). Enables Shapley attribution. |
+| `accumulates` | dict | `kind: stock` only. Declares that the stock changes **only** through named flows, as an exact bookkeeping identity rather than a regression: `{inflows: [...], outflows: [...]}` (Form F, `S[t] = S[t-1] + Σ inflows − Σ outflows`) or `{inflows: [...], exit_rate: <name>}` (Form R, `S[t] = S[t-1](1 − h[t]) + Σ inflows`, with the exit rate `h` derived by the engine and added to the tree under that name). The flows become the stock's parents; do not list `parents` as well. Verified at load; RCA replays it, and what-if reads Form R's steady state. See [Accumulation](#accumulation-stocks-that-change-only-through-their-flows). |
 | `priors` | dict | Bayesian priors for the causal coefficients (see below) |
 | `lags` | dict | Per-parent time lag in grain steps **at the node's grain** (days for a daily node, weeks for a weekly one). On a probabilistic node, regresses the child on each parent's value `N` steps earlier; combined with `formula`, declares a cohort-aligned lagged identity. See [Lagged regressors](#lagged-regressors). |
 | `expected_signs` | dict | Per-parent declared coefficient direction (`positive` \| `negative`) on a probabilistic node. **Not a prior.** The fit is unconstrained, but a posterior that contradicts the declaration raises a `sign_warnings` diagnostic (reported in `/analyze`, `/metrics`, RCA responses, and the UI). |
@@ -556,6 +557,144 @@ That preserves the identity exactly, so every attribution stays exact, and it
 usually reads better, since the intermediate node is a number someone in the
 business already talks about. (The same cap applies to what-if scenario sources,
 which enumerate the same coalitions.)
+
+## Accumulation (stocks that change only through their flows)
+
+A stock such as open deals, inventory or active subscribers is a level carried
+from one period to the next. It changes only through what flows in and out of
+it. A regression of the stock on its flows cannot say that: an edge is level on
+level, and an integral is not an edge. `accumulates:` declares the bookkeeping
+identity instead, so the engine can check it against the data, replay it in RCA
+and solve it for a steady state in what-if. Read [Accumulating
+stocks](model.md#accumulating-stocks) for what the numbers then mean and for
+which form to choose.
+
+**Form F: inflows and outflows.** The stock gains its inflows and loses its
+outflows, every period:
+
+```yaml
+- name: new_subscriptions
+  source: subs.metrics.new_subscriptions
+  grain: week
+- name: churned_subscriptions
+  source: subs.metrics.churned_subscriptions
+  grain: week
+- name: active_subscriptions
+  source: subs.metrics.active_subscriptions
+  grain: week
+  kind: stock
+  accumulates:
+    inflows: [new_subscriptions]
+    outflows: [churned_subscriptions]
+```
+
+meaning `active_subscriptions[t] = active_subscriptions[t-1] + new_subscriptions[t] − churned_subscriptions[t]`.
+
+**Form R: inflows and an exit rate.** What leaves is a share of what is there:
+
+```yaml
+- name: leads
+  source: crm.metrics.leads
+  grain: week
+- name: closed_deals
+  source: crm.metrics.closed_deals
+  grain: week
+- name: open_deals
+  source: crm.metrics.open_deals
+  grain: week
+  kind: stock
+  accumulates:
+    inflows: [leads]
+    exit_rate: deal_exit_rate      # a new node the engine derives
+    outflows: [closed_deals]       # optional: what the exit rate is derived from
+```
+
+meaning `open_deals[t] = open_deals[t-1] · (1 − deal_exit_rate[t]) + leads[t]`.
+You do not write SQL for the exit rate and you do not declare it as a metric.
+The engine derives it at load and adds it to the tree as a node called
+`deal_exit_rate`:
+
+- **from `outflows`, when you give them:** `h[t] = Σ outflows[t] / S[t-1]`. The
+  identity then keeps a residual (the stock against what its declared flows put
+  there), which the load-time check measures and RCA reports as `unexplained`.
+- **implied, when you do not:** `h[t] = (S[t-1] + Σ inflows[t] − S[t]) / S[t-1]`,
+  the exit rate that closes the identity exactly. The stock then has no
+  residual of its own, by construction, and anything that moved it outside the
+  declared inflows (a write-off, a migration, a data fault) is inside the exit
+  rate instead. Declare `outflows` whenever you measure them.
+
+The derived node is a `kind: rate` with the stock as its denominator, read one
+period back, so a window's exit rate is `Σ outflow / Σ S[t-1]`: the share of the
+stock open at the start of each period that left during it. It is undefined in a
+period that opened empty and in the first loaded period, which has no `S[t-1]`;
+neither is filled. It has **no parents**: Form R declares the exit rate
+exogenous to the stock it drains, which is what lets it be a root cause. In the
+outflow form the outflows are what the exit rate is computed from, not parents
+of the stock (`h · S[t-1]` already is the outflow).
+
+**Rules**, each refused at parse with the reason:
+
+- `kind: stock`, and a `source`: the identity says how the stock changes, not
+  where it started, so the stock's own measured level is needed.
+- No `parents`: they are set from `accumulates`, inflows first, then the
+  outflows (Form F) or the exit rate (Form R), and that is their order on every
+  payload.
+- No `formula`, `lags`, `priors`, `expected_signs`, `interventions` or
+  `baseline`, and no `likelihood` other than `gaussian`. The relation is an
+  identity, not a regression: there is no coefficient for a prior and no
+  regressor for a lag or a step. Declare a lag or a step on the flow it happened
+  to.
+- At least one inflow or outflow; Form R needs at least one inflow.
+- Each name once: not in both lists, not as the exit rate too, not the stock
+  itself.
+- Every inflow and outflow is a `kind: flow` metric in the tree. A rate belongs
+  in `exit_rate`; a stock cannot flow into another stock.
+- The exit rate's name must be an identifier and must be **new**. A name that
+  collides with a declared metric is refused rather than merged, and two
+  stocks may not share one.
+- Hand-writing `exit_rate_of:` (the field the engine sets on the node it adds)
+  is refused.
+- At most **10** paths (inflows plus outflows, or inflows plus the exit rate).
+  The RCA decomposition is an exact Shapley value over the paths, which
+  enumerates every subset of them. The remedy is the same as for a wide
+  formula: sum some flows into an intermediate formula node and name that node
+  here.
+- Grains follow the parent rules: a flow may be finer than the stock (it is
+  summed up to the stock's grain) but never coarser, so a stock finer than its
+  flows is refused. A Form R stock's outflows are checked the same way.
+- Not under `provider: none`: the identity is replayed from measured data.
+
+**Checked at load, warned rather than refused.** Over the whole loaded window,
+with the worst periods named in the log:
+
+- Form F and Form R with outflows: the residual
+  `S[t] − S[t-1] − Σ inflows + Σ outflows`, as a share of the gross flow per
+  period. Above 1% it warns. It is measured against the flows, not the level,
+  so a units mistake on a stock a hundred times its weekly flows cannot hide.
+- Form R, implied: how many periods have an exit rate outside `[0, 1]`. Below 0
+  the stock grew by more than its declared inflows put in; above 1, more left
+  than was open. Either is something outside the declared flows that the exit
+  rate absorbed.
+- A stock the provider counts with `count_distinct` over finer rows is accepted
+  by the [period-fold check](#a-stock-the-provider-would-add-up), and named
+  again here: it is the entities active at any point in the period, not the
+  level at its end, so the identity will not close exactly and the turnover
+  inside each period lands in the residual (or, implied, in the exit rate).
+
+**What the parser cannot check.** Units. The identity needs every term in one
+unit: a stock of units fed by shipments in cases needs a formula node converting
+cases to units, named as the inflow. The load-time drift warning is how you find
+out you missed one. Nor can it check that the stock is a **period-end level**.
+A stock that is an average over the period, or a count of everything active
+during it, does not satisfy the identity; declare neither form on it (see
+[when to declare neither](model.md#when-to-declare-neither)).
+
+**Not supported yet.** Parents on the derived exit rate (a regression of the
+exit rate on staffing, say). It is a coherent extension, since the exit rate is
+a series like any other, and is refused for now because the first version keeps
+the exit rate exogenous and the identity the only thing the engine adds. If you
+need it, measure the exit rate as its own metric, regress it on its drivers,
+and model the stock as a regression on it instead.
 
 ## Lagged regressors
 

@@ -113,6 +113,25 @@ last_row, leading, interior, trailing, whole_window, filled}}`), so an
 assistant narrating a quiet tail knows those zeros are the tree's statement
 that nothing happened, not observations.
 
+An **accumulating stock** (roadmap S26; a stock that declares
+[`accumulates`](yaml-reference.md#accumulation-stocks-that-change-only-through-their-flows))
+arrives from `run_rca` with `attribution_method: "accumulation"`,
+`components.momentum`, a `path` on each contribution (`inflow`, `outflow` or
+`exit_rate`) and an `accumulation` block (its form, how the exit rate was
+derived, the opening level it was replayed from, the replayed gap and, in Form
+R, the Little's-law equilibrium per window; the per-path baselines are dropped
+in compaction). `how_to_read` gains one line per such node: momentum is what
+the stock would have done anyway and is never a cause, the departure is
+explained through the paths, and `unexplained` is change outside the declared
+flows, or zero by construction when the exit rate was implied (then any such
+change is inside the exit rate). `get_tree` and `explain_metric` carry the
+stock's `accumulates` (`form`, `inflows`, `outflows`, `exit_rate`,
+`exit_rate_source`) and the engine-added exit rate's `exit_rate_of`. A
+`run_whatif` node for a Form R stock carries `steady_state` (both equilibria and
+`periods_to_95pct`), and `how_to_read` gains a line telling the agent to quote
+how long the stock takes to settle beside the delta; a scenario through a Form F
+stock is refused by name, since it has no steady state.
+
 A `run_whatif` node keeps **both** honesty flags, because they ask for
 different narration. `extrapolation: true` means the scenario leaves the range
 the fit was learned over — speculative, still worth pricing. `non_physical:

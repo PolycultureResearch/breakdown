@@ -262,6 +262,14 @@ RCA can tell you *where* signups fell: which region, which plan.
     region: customer__region
 ```
 
+- **Say how a stock changes.** A stock that changes only through its flows
+  (open deals, inventory, active subscribers) can declare it with
+  `accumulates:` instead of being regressed on them. RCA then splits its gap
+  into each flow's share and the momentum it carried in, and what-if can say
+  where it settles. See
+  [Accumulation](yaml-reference.md#accumulation-stocks-that-change-only-through-their-flows)
+  for the two forms and [model.md](model.md#which-form-to-use) for which one
+  to pick.
 - **Ask what-if.** The **What-if** tab runs do-operator interventions through
   the fitted tree: move a driver 10% and see the propagated effect on every
   downstream metric, with credible intervals.
