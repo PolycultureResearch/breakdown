@@ -238,18 +238,46 @@ def localization_rows(rows, seed_of, vertical) -> list[dict]:
     # the primary's alone. Rows written before schema 3 had one root, so
     # their primary rank is their rank, and every acceptable root is it.
     df["rank"] = pd.to_numeric(df["rank"], errors="coerce")
-    for col in ("rank_primary", "all_roots_top3", "root_ranks"):
+    for col in (
+        "rank_primary",
+        "all_roots_top3",
+        "root_ranks",
+        "group_rank",
+        "leader_leads",
+        "emitted_groups",
+    ):
         if col not in df:
             df[col] = None
     new = df["root_ranks"].map(lambda v: isinstance(v, list))
     primary = pd.to_numeric(df["rank_primary"], errors="coerce").where(new, df["rank"])
     all_top3 = df["all_roots_top3"].where(new, df["rank"] <= 3)
-    for suffix, rank in (("", df["rank"]), ("_primary", primary)):
+    # The group reading (rows from format 9): one entry for the whole truth
+    # group, and whether the primary leads it. A one-root row is its own group.
+    grouped = df["group_rank"].notna() | df["leader_leads"].notna()
+    group = pd.to_numeric(df["group_rank"], errors="coerce").where(grouped, df["rank"])
+    leads = df["leader_leads"].where(grouped, df["rank"].notna()).astype(bool)
+    for prefix, suffix, rank in (
+        ("", "", df["rank"]),
+        ("", "_primary", primary),
+        ("group_", "", group),
+    ):
         ranked = rank.notna()
-        df["top1" + suffix] = (rank == 1).astype(float)
-        df["top3" + suffix] = (rank <= 3).astype(float)
-        df["reciprocal_rank" + suffix] = np.where(ranked, 1.0 / rank.where(ranked, 1.0), 0.0)
+        df[f"{prefix}top1{suffix}"] = (rank == 1).astype(float)
+        df[f"{prefix}top3{suffix}"] = (rank <= 3).astype(float)
+        df[f"{prefix}reciprocal_rank{suffix}"] = np.where(
+            ranked, 1.0 / rank.where(ranked, 1.0), 0.0
+        )
     df["all_roots_top3"] = all_top3.astype(bool).astype(float)
+    df["leader_leads"] = leads.astype(float)
+    df["group_top1_and_leader"] = ((group == 1) & leads).astype(float)
+    # The engine's own cause groups, where its payload has them; a unit is
+    # None (not counted) where it does not.
+    df["emitted_group_contains_leader"] = df["emitted_groups"].map(
+        lambda e: float(e["contains_leader"]) if isinstance(e, dict) else None
+    )
+    df["emitted_group_jaccard"] = df["emitted_groups"].map(
+        lambda e: e.get("leader_group_jaccard") if isinstance(e, dict) else None
+    )
     # How many acceptable roots this tree holds, for the reader to see where
     # `top1` and `top1_primary` can differ at all.
     df["acceptable_roots_on_tree"] = df["root_ranks"].map(
@@ -275,6 +303,13 @@ def localization_rows(rows, seed_of, vertical) -> list[dict]:
         "reciprocal_rank_primary",
         "all_roots_top3",
         "acceptable_roots_on_tree",
+        "group_top1",
+        "group_top3",
+        "group_reciprocal_rank",
+        "leader_leads",
+        "group_top1_and_leader",
+        "emitted_group_contains_leader",
+        "emitted_group_jaccard",
     )
     for (method, role), g in _with_all(df).groupby(["method", "role"]):
         for metric in metrics:
@@ -1113,8 +1148,11 @@ def _render_vertical(rows: list[dict]) -> list[str]:
         )
         if multi:
             out += [
-                "Some worlds accept more than one root: top-1 and top-3 count a hit on any "
-                "acceptable root; the primary columns count the primary alone.",
+                "Some worlds accept more than one root. The acceptable roots are scored as "
+                "one truth cause group: the group's rank is 1 + the nodes outside it ranked "
+                "above its best-placed member, and *leader leads* is whether the primary "
+                "root is the group's top-ranked member. Further right, the any-root top-1 "
+                "(equal to the group's by construction) and the primary alone.",
                 "",
             ]
         body = []
@@ -1128,20 +1166,32 @@ def _render_vertical(rows: list[dict]) -> list[str]:
             index = _pick(loc, method=method)
             for role in _roles(index):
                 g = lambda m: index.get((role, m))  # noqa: E731
+                head = "group_" if multi else ""
                 body.append(
                     [
                         method,
                         role,
                         str(g("top1")["n"]),
                         _cell(g("candidates"), digits=1),
-                        _cell(g("top1"), pct=True),
-                        _cell(g("top3"), pct=True),
-                        _cell(g("reciprocal_rank")),
+                        _cell(g(f"{head}top1"), pct=True),
+                        _cell(g(f"{head}top3"), pct=True),
+                        _cell(g(f"{head}reciprocal_rank")),
+                    ]
+                    + (
+                        [
+                            _cell(g("group_top1_and_leader"), pct=True),
+                            _cell(g("leader_leads"), pct=True),
+                        ]
+                        if multi
+                        else []
+                    )
+                    + [
                         _cell(g("top1_with_evidence"), pct=True),
                         _cell(g("first_place_lacks_evidence"), pct=True),
                     ]
                     + (
                         [
+                            _cell(g("top1"), pct=True),
                             _cell(g("top1_primary"), pct=True),
                             _cell(g("top3_primary"), pct=True),
                             _cell(g("all_roots_top3"), pct=True),
@@ -1151,18 +1201,35 @@ def _render_vertical(rows: list[dict]) -> list[str]:
                     )
                 )
         out += _table(
-            [
-                "Method",
-                "Root role",
-                "worlds",
-                "nodes ranked",
-                "top-1",
-                "top-3",
-                "mean reciprocal rank",
-                "top-1 with evidence",
-                "first place lacks evidence",
-            ]
-            + (["top-1 (primary)", "top-3 (primary)", "all roots top-3"] if multi else []),
+            (
+                [
+                    "Method",
+                    "Root role",
+                    "worlds",
+                    "nodes ranked",
+                    "group top-1",
+                    "group top-3",
+                    "group mean reciprocal rank",
+                    "group top-1 and leader leads",
+                    "leader leads",
+                ]
+                if multi
+                else [
+                    "Method",
+                    "Root role",
+                    "worlds",
+                    "nodes ranked",
+                    "top-1",
+                    "top-3",
+                    "mean reciprocal rank",
+                ]
+            )
+            + ["top-1 with evidence", "first place lacks evidence"]
+            + (
+                ["top-1 (any root)", "top-1 (primary)", "top-3 (primary)", "all roots top-3"]
+                if multi
+                else []
+            ),
             body,
         )
 

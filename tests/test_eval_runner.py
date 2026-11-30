@@ -1035,6 +1035,8 @@ def test_a_run_goes_from_manifest_to_scoreboard_and_resumes_without_refitting(tm
     first = next(r for r in loc if r["method"] == "innovation_contribution")
     assert (first["rank"], first["rank_primary"], first["hit_root"]) == (1, 1, "signup_rate")
     assert first["root_ranks"][0]["rank"] == 1 and first["all_roots_top3"] is True
+    assert (first["group_rank"], first["leader_leads"]) == (1, True)
+    assert first["emitted_groups"] is None  # the engine emits no cause_groups yet
     assert (
         rows[("Q3 localization", "top1_with_evidence", "innovation_evidence", "rate")]["value"]
         == 1.0
@@ -1223,6 +1225,85 @@ def test_the_scoreboard_keeps_the_primary_only_score_beside_the_any_root_one():
     # A board with one root per world renders the table it always did.
     single = localization_rows([_q3_row("w1", 1, 2)], {"w1": 1}, "v")
     assert "top-1 (primary)" not in "\n".join(_render_vertical(single))
+
+
+def test_q3_scores_the_truth_group_and_whether_its_leader_leads(mapping):
+    from evalrunner.runner import group_rank, root_ranks
+
+    roots = _roots(mapping, "churn_rate", "base")  # the group; churn_rate leads
+    # The group is found through `base`, under one outsider: second, led wrongly.
+    got = root_ranks(["paid_sessions", "base", "churn_rate"], roots)
+    assert (got["group_rank"], got["group_first_member"], got["leader_leads"]) == (
+        2,
+        "base",
+        False,
+    )
+    assert got["group_rank"] == got["rank"]  # the same number, by construction
+    # Members never push each other down; outsiders above the group always count.
+    got = group_rank(["churn_rate", "base", "paid_sessions"], roots)
+    assert (got["group_rank"], got["leader_leads"]) == (1, True)
+    got = group_rank(["paid_sessions", "other_sessions", "churn_rate", "base"], roots)
+    assert (got["group_rank"], got["leader_leads"]) == (3, True)
+    assert group_rank(["paid_sessions"], roots) == {
+        "group_rank": None,
+        "group_first_member": None,
+        "leader_leads": False,
+    }
+    # One root: the group is the root, so nothing changes.
+    (alone,) = _roots(mapping, "churn_rate")
+    assert group_rank(["base", "churn_rate"], [alone])["group_rank"] == 2
+
+
+def test_the_engines_cause_groups_are_scored_when_its_payload_has_them(mapping):
+    """`cause_groups` (time-and-correlated-causes design §5.1) is not emitted
+    yet: a payload without it scores None, and a synthetic one is scored."""
+    from evalrunner.runner import emitted_groups
+
+    roots = _roots(mapping, "churn_rate", "base")
+    assert emitted_groups({"ranked_causes": [], "nodes": {}}, roots) is None
+    payload = {
+        "cause_groups": [
+            {"members": ["paid_sessions", "other_sessions"], "order": ["paid_sessions"]},
+            {"members": ["base", "churn_rate", "paid_sessions"], "order": ["base", "churn_rate"]},
+        ]
+    }
+    got = emitted_groups(payload, roots)
+    assert got["n_groups"] == 2 and got["contains_leader"] and got["leader_group_index"] == 1
+    assert got["leader_group_members"] == ["base", "churn_rate", "paid_sessions"]
+    assert got["leader_group_jaccard"] == pytest.approx(2 / 3)
+    assert got["leader_group_led_by_leader"] is False
+    assert got["best_jaccard"] == pytest.approx(2 / 3)
+    miss = emitted_groups({"cause_groups": [{"members": ["base"]}]}, roots)
+    assert not miss["contains_leader"] and miss["leader_group_jaccard"] is None
+    assert miss["best_jaccard"] == pytest.approx(0.5)
+
+
+def test_the_group_scores_head_q3_where_a_world_has_several_roots():
+    from evalrunner.scoreboard import _render_vertical, localization_rows
+
+    ranks = [
+        {"metric": "a", "mapping": "on_tree", "rank": 2},
+        {"metric": "b", "mapping": "on_tree", "rank": 1},
+    ]
+    group = dict(rank_primary=2, root_ranks=ranks, all_roots_top3=True, group_rank=1)
+    emitted = {"contains_leader": True, "leader_group_jaccard": 0.5}
+    rows = [
+        _q3_row("w0", 0, 1, leader_leads=False, emitted_groups=emitted, **group),
+        _q3_row("w1", 1, 1, leader_leads=True, emitted_groups=None, **group),
+        _q3_row("w2", 2, 3),  # before format 9: a one-root group of itself
+    ]
+    out = localization_rows(rows, {"w0": 0, "w1": 1, "w2": 2}, "v")
+    got = {r["metric"]: r["units"] for r in out if r["role"] == "all"}
+    assert got["group_top1"] == {"w0": 1.0, "w1": 1.0, "w2": 0.0}
+    assert got["group_top3"] == {"w0": 1.0, "w1": 1.0, "w2": 1.0}
+    assert got["leader_leads"] == {"w0": 0.0, "w1": 1.0, "w2": 1.0}
+    assert got["group_top1_and_leader"] == {"w0": 0.0, "w1": 1.0, "w2": 0.0}
+    assert got["emitted_group_contains_leader"] == {"w0": 1.0, "w1": None, "w2": None}
+    assert got["emitted_group_jaccard"]["w0"] == 0.5
+    text = "\n".join(_render_vertical(out))
+    assert "group top-1 and leader leads" in text and "top-1 (any root)" in text
+    single = "\n".join(_render_vertical(localization_rows([rows[2]], {"w2": 2}, "v")))
+    assert "group top-1" not in single and "| top-1 |" in single
 
 
 def _with_root_metrics(root, roots, version=3):

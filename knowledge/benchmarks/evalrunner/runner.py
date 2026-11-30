@@ -65,7 +65,8 @@ ROW_FORMAT_VERSION = 1
 # 6 adds `slices` (slice localization, Q4), 7 their rank by |excess|.
 # 8 adds the acceptable roots (schema 3): `rank` is the best-placed acceptable
 # root's, `rank_primary` the primary's, and a target never is an acceptable root.
-SINGLE_ROW_FORMAT_VERSION = 8
+# 9 scores them as a group (`group_rank`, `leader_leads`, `emitted_groups`).
+SINGLE_ROW_FORMAT_VERSION = 9
 
 DEV_SEEDS = tuple(range(0, 5))
 HELD_OUT_SEEDS = tuple(range(5, 10))
@@ -725,6 +726,10 @@ def run_single(lw, job, run, writer, common) -> None:
             "n_scope": len(scope),
             "truth_abs_z": truth_z,
             "acceptable_roots": [r.describe() for r in roots],
+            # The engine's own cause groups (time-and-correlated-causes design
+            # §4.3, §5.1), scored against the truth group; None until the RCA
+            # payload carries `cause_groups`.
+            "emitted_groups": emitted_groups(rca, roots),
         }
         for method, ranking in rankings.items():
             first = ranking[0] if ranking else None
@@ -855,6 +860,69 @@ def root_ranks(ranking: list[str], roots) -> dict[str, Any]:
         "root_ranks": ranks,
         "all_roots_top3": bool(on_tree)
         and all(x["rank"] is not None and x["rank"] <= 3 for x in on_tree),
+        **group_rank(ranking, roots),
+    }
+
+
+def _truth_group(roots) -> tuple[set[str], set[str]]:
+    """`(members, leader)` in node terms: every on-tree acceptable root's
+    truth nodes, and the primary's (`root_metrics[0]`, expected to lead)."""
+    members = set().union(*(r.mapping.truth for r in roots if r.mapping.on_tree))
+    return members, set(roots[0].mapping.truth)
+
+
+def group_rank(ranking: list[str], roots) -> dict[str, Any]:
+    """Q3 scored as a group (Devon, 2026-11-30): the acceptable roots are one
+    true cause, collapsed into one entry of the ranked list, ranked at 1 + the
+    non-members above its best-placed member.
+
+    That number is, by construction, the any-root `rank`: everything above the
+    best-placed member is a non-member. What the group reading adds is the
+    leader: `leader_leads` is whether the group's top-ranked member is the
+    primary (`root_metrics[0]`), and `group_top1_and_leader` on the
+    scoreboard asks for both, which a ranking that finds the group through a
+    downstream member does not get. On a one-root world `leader_leads` is
+    whether the root was ranked at all."""
+    members, leader = _truth_group(roots)
+    # Everything above the best-placed member is a non-member, so its index
+    # is the count of non-members above the group.
+    first = next(((i, n) for i, n in enumerate(ranking) if n in members), None)
+    if first is None:
+        return {"group_rank": None, "group_first_member": None, "leader_leads": False}
+    return {
+        "group_rank": 1 + first[0],
+        "group_first_member": first[1],
+        "leader_leads": first[1] in leader,
+    }
+
+
+def emitted_groups(rca: dict[str, Any], roots) -> dict[str, Any] | None:
+    """The engine's `cause_groups`, when its RCA payload has them, against the
+    truth group: whether one emitted group contains the leader, that group's
+    Jaccard overlap with the truth group (in node terms), and whether it puts
+    the leader first in its `order`. None when the payload has no
+    `cause_groups` (the engine does not emit them yet)."""
+    groups = (rca or {}).get("cause_groups")
+    if groups is None:
+        return None
+    members, leader = _truth_group(roots)
+
+    def jaccard(g: set[str]) -> float | None:
+        union = g | members
+        return len(g & members) / len(union) if union else None
+
+    sets = [set(g.get("members") or ()) for g in groups]
+    index = next((i for i, g in enumerate(sets) if g & leader), None)
+    found = None if index is None else groups[index]
+    order = (found or {}).get("order") or []
+    return {
+        "n_groups": len(groups),
+        "contains_leader": index is not None,
+        "leader_group_index": index,
+        "leader_group_members": None if found is None else sorted(sets[index]),
+        "leader_group_jaccard": None if index is None else jaccard(sets[index]),
+        "leader_group_led_by_leader": None if found is None else bool(order and order[0] in leader),
+        "best_jaccard": max((jaccard(g) for g in sets), default=None),
     }
 
 
