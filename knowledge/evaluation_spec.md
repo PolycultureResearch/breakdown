@@ -228,10 +228,20 @@ effects say moved, with the largest relative change. The stock moves as well,
 because churned subscriptions leave it, but by a small fraction of what the
 rate moves by.
 
+**Several acceptable roots** (world-set schema 3, Devon 2026-11-30). Two
+nodes can both be a right answer: Meridian's `legal_backlog` slows deal
+exits, which shows first in `open_deals` and later in `pipeline_age_days`,
+and an analyst reading the ranked list reaches the right conclusion from
+either. A record then names every acceptable root in `root_metrics`, primary
+first; `root_metric` and every `root_metric_*` / `root_effect` field describe
+the primary. A top-k hit is any acceptable root in the top k (§12, "Several
+acceptable roots").
+
 **The target and its window.** The target is the deepest node downstream of
-the root whose metric the measured effects say moved. Its window starts in
-the period holding the root's onset and runs to the anomaly's end, at most 28
-days, in whole periods of the target's grain.
+the primary root whose metric the measured effects say moved; an acceptable
+root is never the target. Its window starts in the period holding the
+primary root's onset and runs to the anomaly's end, at most 28 days, in
+whole periods of the target's grain.
 
 ### 5.4 Counterfactual attribution (Q5)
 
@@ -436,8 +446,10 @@ Legacy trees still run: `demo/white_cube_tree.yml`, and
 its four channel-filtered session nodes. They are breakdown's own benchmark
 and demo trees, not canonical, and the scoreboard says so.
 
-**World sets must be schema_version 2** (the generator's spec §10.4). A
-version 1 set is refused before anything else is read, naming the version
+**World sets must be schema_version 2 or 3** (the generator's spec §10.4).
+Version 3 adds, per anomaly record, `root_metrics` (every acceptable root,
+primary first) and `root_metrics_confirmed`; a version 2 record is read as
+one acceptable root, its `root_metric`. A version 1 set is refused before anything else is read, naming the version
 found and the one needed; `--allow-schema-v1` reads one anyway, stamped. The
 loader's contradiction checks (a side's stated rule against its input's own)
 stay as a second line.
@@ -468,6 +480,21 @@ uv run python knowledge/benchmarks/evaluate.py diff before.json after.json
 horizon, ranking method, role and vertical: `value` (mean over seeds),
 `spread` (standard deviation across seeds), `n_seeds`, `n`, and `units`, the
 metric's value in each world. `diff` pairs two scoreboards on `units`.
+
+*Schema change, 2026-11-30 (acceptable roots).* Fields were added and none
+renamed. Q3 rows gain the metrics `top1_primary`, `top3_primary`,
+`reciprocal_rank_primary`, `all_roots_top3` and `acceptable_roots_on_tree`;
+`top1`, `top3`, `reciprocal_rank` and `top1_with_evidence` now count a hit on
+any acceptable root, which on a one-root world (every schema 2 world) is the
+number they always were. `coverage.targets` entries gain `root_metrics` and
+`hit_root`; `singles` entries gain `root_metrics` and `acceptable_roots`.
+Raw `localization` rows gain `rank_primary`, `hit_root`, `root_ranks`,
+`all_roots_top3` and `acceptable_roots`; off-tree rows gain
+`alternate_roots_on_tree`; `nodes` rows gain `is_acceptable_root`;
+`attribution` rows gain `attribution_truth`; every single-world row gains
+`root_metrics`. A diff against an older scoreboard pairs `top1` with `top1`;
+on worlds with several roots compare `top1_primary` against the old `top1`
+for like with like.
 
 **Tests.** `tests/test_eval_runner.py`, on hand-written world sets
 (`tests/eval_worlds_fixture.py`). One test fits; the rest run in two seconds.
@@ -648,6 +675,43 @@ parent moved, the label stays on the formula node and the row says so.
 
 **Onset** (§5.2): a `first_diff` not before the declared start, then `onset`,
 then the declared start.
+
+**Several acceptable roots** (§5.3; schema 3). Devon's decision: a record may
+accept more than one root. What each question does with them:
+
+- *Mapping.* The primary maps as before. Every other root is its own metric
+  at the record's slice when a node is bound there, else its total, through
+  the same formula-parent rule; the rate and mix rules (`root_metric_rate`,
+  `root_metric_mix`) describe the primary and are not applied to the others.
+  A `root_metrics` whose first entry is not `root_metric`, or that repeats a
+  metric, is refused when the run is planned, never reordered. A world whose
+  primary is off this tree stays `off_tree` even when another root is on it
+  (the off-tree row names those in `alternate_roots_on_tree`): the primary is
+  the mechanism the generator planted, and Q2, Q4 and Q5 are asked of it.
+- *Q3.* `rank` is the best-placed acceptable root's, `hit_root` the metric
+  that placed it (the earlier in `root_metrics` on a tie), and `root_ranks`
+  every root's rank with its mapping and `root_metrics_confirmed` flag. A
+  top-k hit is `rank <= k`. `rank_primary` is the primary's alone, kept so
+  scoreboards stay comparable. `all_roots_top3` asks every acceptable root on
+  this tree to be in the top three; a root the tree does not hold is not
+  counted against it, one outside the target's scope is. A root the
+  generator did not confirm as moved is still acceptable; its flag is on the
+  row.
+- *The target* (`pick_target`). The rule for a one-root world is unchanged.
+  With several roots: the deepest moved node downstream of the primary's
+  truth, excluding every acceptable root (a root is a cause to rank, not the
+  symptom the reader asks about, and the ranking leaves the target out). If
+  the primary has no descendant left, the deepest moved node downstream of
+  every other on-tree acceptable root (basis prefixed
+  `common_descendant_of_alternates:`); none, and the world is `no_target`.
+- *Q2 detection* is the primary's onset score, as before.
+- *Q4 slices* stay on the primary: `root_slice` is the primary's slice, and
+  the question is asked of the node it lands on, whatever the target.
+- *Q5 attribution* stays on the primary's path to the target. Only when the
+  target is not downstream of the primary (it was chosen under the other
+  roots) is the question ill-defined for it, and then the path is scored
+  from the acceptable roots that reach the target; the rows name them in
+  `attribution_truth`.
 
 **The target is chosen per anomaly, from the set's verdict.** One twin's
 `moved` is noisy, so the same anomaly got a different target in different
