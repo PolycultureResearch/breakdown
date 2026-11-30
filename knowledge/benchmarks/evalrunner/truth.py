@@ -36,8 +36,16 @@ score:
   Failing both, the declared start. A node bound to one slice member reads
   its own slice's stats from the twin's `effects_summary.parquet`. The
   source used is on every row.
-- **Target** (`pick_target`). The deepest node downstream of the truth that
-  moved: "the top metric the anomaly reaches".
+- **Several acceptable roots** (`acceptable_roots`, schema 3). A record may
+  name more than one metric a reader could rightly call the root
+  (`root_metrics`, primary first; `root_metric` is always the first). Each is
+  mapped like the primary, at the record's slice, without the rate and mix
+  rules, which describe the primary only. A schema 2 record is one root.
+- **Target** (`pick_target`). The deepest node downstream of the primary
+  root's truth that moved: "the top metric the anomaly reaches". Acceptable
+  roots are causes, never the target. When the primary has no descendant in
+  the tree, the deepest moved node downstream of every other on-tree
+  acceptable root.
 """
 
 from __future__ import annotations
@@ -194,9 +202,78 @@ def _bound(dag, plan: TreePlan, metric: str, root_slice: dict) -> tuple[str | No
     return None, ""
 
 
+class TruthContradiction(ValueError):
+    """A ground-truth record that contradicts its own contract."""
+
+
+def acceptable_root_metrics(record: dict[str, Any]) -> list[str]:
+    """Every metric the record accepts as the root, primary first.
+
+    Schema 3 records carry `root_metrics`; a schema 2 record has only
+    `root_metric`, which is its one acceptable root. A `root_metrics` whose
+    first entry is not `root_metric`, or that repeats a metric, contradicts
+    the contract and is refused, never reordered."""
+    primary = record.get("root_metric")
+    roots = record.get("root_metrics")
+    if roots is None:
+        return [primary] if primary else []
+    roots = list(roots)
+    if not roots or roots[0] != primary or len(set(roots)) != len(roots):
+        raise TruthContradiction(
+            f"anomaly {record.get('id')!r}: root_metrics {roots} must start with root_metric "
+            f"{primary!r} and name each metric once"
+        )
+    return roots
+
+
+@dataclass
+class AcceptableRoot:
+    """One metric the record accepts as the root, in tree terms."""
+
+    metric: str
+    mapping: RootMapping
+    primary: bool
+    # The generator's `root_metrics_confirmed`: whether it measurably moved.
+    # None when the record does not say (a schema 2 record, or undecided).
+    confirmed: bool | None = None
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            "primary": self.primary,
+            "mapping": self.mapping.status,
+            "truth": self.mapping.truth,
+            "confirmed": self.confirmed,
+        }
+
+
+def map_roots(
+    dag: nx.DiGraph, plan: TreePlan, record: dict[str, Any], measured: Measured | None = None
+) -> list[AcceptableRoot]:
+    """Every acceptable root mapped to the tree, primary first. The primary
+    is `map_root`'s answer; each other root is its metric at the record's
+    slice, else its total, with the same formula-parent rule."""
+    measured = as_measured(record, measured)
+    metrics = acceptable_root_metrics(record)
+    if not metrics:
+        return [AcceptableRoot("", map_root(dag, plan, record, measured), primary=True)]
+    confirmed = record.get("root_metrics_confirmed") or {}
+    root_slice = record.get("root_slice") or {}
+    out = []
+    for i, metric in enumerate(metrics):
+        mapping = (
+            map_root(dag, plan, record, measured)
+            if i == 0
+            else _map_metric(dag, plan, metric, root_slice, measured)
+        )
+        out.append(AcceptableRoot(metric, mapping, primary=i == 0, confirmed=confirmed.get(metric)))
+    return out
+
+
 def map_root(
     dag: nx.DiGraph, plan: TreePlan, record: dict[str, Any], measured: Measured | None = None
 ) -> RootMapping:
+    """The primary root (`root_metric`) in tree terms."""
     measured = as_measured(record, measured)
     metric = record.get("root_metric")
     root_slice = record.get("root_slice") or {}
@@ -216,7 +293,12 @@ def map_root(
         node, _ = _bound(dag, plan, ratio, root_slice)
         if node is not None and not _is_formula(dag, node):
             return RootMapping(status, node, [node], note=f"root '{metric}' {how} '{ratio}'")
+    return _map_metric(dag, plan, metric, root_slice, measured)
 
+
+def _map_metric(
+    dag: nx.DiGraph, plan: TreePlan, metric: str, root_slice: dict, measured: Measured
+) -> RootMapping:
     node, status = _bound(dag, plan, metric, root_slice)
     if node is None:
         why = "was dropped from the tree as unserved" if metric in plan.dropped else "is not a node"
@@ -281,13 +363,34 @@ def pick_target(
     record: dict[str, Any],
     truth: list[str],
     measured: Measured | None = None,
+    alternates: list[list[str]] = (),
 ) -> tuple[str | None, str]:
     """`(target, basis)`: the deepest moved node downstream of the truth.
     The basis is `set:<verdict column>` or `twin_moved` (which source said the target
-    moved), or `fallback_deepest_descendant` when none is known to have."""
+    moved), or `fallback_deepest_descendant` when none is known to have.
+
+    `alternates` are the truth nodes of the record's other acceptable roots
+    (empty for a one-root record, which then gets exactly the target it always
+    did). No acceptable root is ever the target: it is a cause the reader may
+    name, so it is ranked, not explained. When the primary truth has no
+    descendant left, the target is chosen the same way among the nodes
+    downstream of every on-tree alternate, and the basis is prefixed
+    `common_descendant_of_alternates:`."""
     measured = as_measured(record, measured)
-    downstream = set().union(*(nx.descendants(dag, t) for t in truth)) - set(truth)
+    alternates = [list(a) for a in alternates if a]
+    roots = set(truth).union(*alternates)
+
+    def below(nodes) -> set[str]:
+        return set().union(*(nx.descendants(dag, t) for t in nodes))
+
+    downstream = below(truth) - roots
+    prefix = ""
+    if not downstream and alternates:
+        downstream = set.intersection(*(below(a) for a in alternates)) - roots
+        prefix = "common_descendant_of_alternates:"
     if not downstream:
+        if alternates:
+            return None, "no acceptable root has a descendant in the tree they share"
         return None, "the root has no descendant in the tree"
     depth = {}
     for n in nx.topological_sort(dag):
@@ -301,8 +404,8 @@ def pick_target(
     moved = [n for n in downstream if verdict[n][0]]
     if moved:
         target = deepest(moved)
-        return target, verdict[target][1]
-    return deepest(downstream), "fallback_deepest_descendant"
+        return target, prefix + verdict[target][1]
+    return deepest(downstream), prefix + "fallback_deepest_descendant"
 
 
 def analysis_window(onset, record: dict[str, Any], grain: str) -> tuple[str, str]:

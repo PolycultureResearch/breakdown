@@ -17,13 +17,16 @@ from pathlib import Path
 from typing import Any
 
 MANIFEST_NAME = "worlds.json"
-# What each version guarantees is the generator's spec §10.4. Version 2 is
-# what this runner is written against; a version 1 set (every set built
-# before 2026-11-20, including sets that carry part of version 2 and cannot
-# say which `moved` rule built them) is refused up front unless the caller
-# asks for it by name, and then the contradiction checks in the loader are
-# the only guard.
-SCHEMA_VERSION = 2
+# What each version guarantees is the generator's spec §10.4. Version 3 is
+# version 2 plus, per anomaly record, `root_metrics` (every acceptable root,
+# primary first) and `root_metrics_confirmed`; a version 2 record is read as
+# one acceptable root (`truth.acceptable_root_metrics`). A version 1 set
+# (every set built before 2026-11-20, including sets that carry part of
+# version 2 and cannot say which `moved` rule built them) is refused up front
+# unless the caller asks for it by name, and then the contradiction checks in
+# the loader are the only guard.
+SCHEMA_VERSION = 3
+SCHEMA_VERSIONS = (2, 3)
 LEGACY_SCHEMA_VERSIONS = (1,)
 STRICT_VERDICT = "verdict"
 WORLD_KINDS = ("null", "single", "story")
@@ -214,7 +217,7 @@ def _need(obj: dict, key: str, where: str):
 def load_world_set(path: str | Path, *, allow_v1: bool = False) -> WorldSet:
     """Read and check a world set's manifest (its directory, or the file).
 
-    Version 2 is required. `allow_v1` reads a version 1 set, for comparing
+    Version 2 or 3 is required. `allow_v1` reads a version 1 set, for comparing
     against a scoreboard built on one; the caller stamps that it did."""
     path = Path(path)
     if path.is_dir():
@@ -227,14 +230,15 @@ def load_world_set(path: str | Path, *, allow_v1: bool = False) -> WorldSet:
     if version in LEGACY_SCHEMA_VERSIONS and not allow_v1:
         raise WorldSetError(
             f"{where} is schema_version {version!r}; this runner needs schema_version "
-            f"{SCHEMA_VERSION}. A version 1 set cannot say which `moved` rule built it and "
+            f"{' or '.join(map(str, SCHEMA_VERSIONS))}. A version 1 set cannot say which `moved` rule built it and "
             "lacks the weekly distinct counts and verdict levels (generator spec §10.4): "
             "rebuild it, or pass --allow-schema-v1 to read it anyway, stamped on the "
             "scoreboard."
         )
-    if version != SCHEMA_VERSION and version not in LEGACY_SCHEMA_VERSIONS:
+    if version not in SCHEMA_VERSIONS and version not in LEGACY_SCHEMA_VERSIONS:
         raise WorldSetError(
-            f"{where} is schema_version {version!r}; this runner reads {SCHEMA_VERSION}. "
+            f"{where} is schema_version {version!r}; this runner reads "
+            f"{' or '.join(map(str, SCHEMA_VERSIONS))}. "
             "Update the runner against the generator's docs/eval_worlds_spec.md before "
             "reading it."
         )
