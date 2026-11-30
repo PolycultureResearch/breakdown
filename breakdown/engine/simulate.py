@@ -66,7 +66,7 @@ from breakdown.engine.model import (
 )
 from breakdown.engine.progress import ProgressFn
 from breakdown.engine.progress import report as _report
-from breakdown.engine.rca import sampling_failures
+from breakdown.engine.rca import sampling_failures, steady_state
 from breakdown.engine.stats import (
     direction_fields,
     effectively_constant,
@@ -549,7 +549,7 @@ def run_scenario(
         # `KeyError`, an HTTP 500 (found by the rule-3 route sweep, grill
         # 2026-10-05). In the cone it is refused by name like any other.
         for n in list(needed):
-            if dag.nodes[n]["definition"].formula:
+            if dag.nodes[n]["definition"].formula or dag.nodes[n]["definition"].accumulates:
                 needed |= set(dag.predecessors(n))
         for n in dag.nodes:
             g = fit_grain(dag, n)
@@ -639,6 +639,7 @@ def run_scenario(
     for s in seeds:
         affected |= nx.descendants(dag, s)
     order = [n for n in nx.topological_sort(dag) if n in affected]
+    _refuse_stock_without_steady_state(dag, order, affected, base_mu)
 
     # A probabilistic node needs a beta_raw distribution only if a delta can
     # actually reach it through a parent. Fitted mode fits on demand: fit_end
@@ -667,7 +668,7 @@ def run_scenario(
     for node in order:
         defn = dag.nodes[node]["definition"]
         parents = list(dag.predecessors(node))
-        if parents and not defn.formula and set(parents) & affected:
+        if parents and not defn.formula and not defn.accumulates and set(parents) & affected:
             needs_beta.add(node)
             if cold_start:
                 continue
@@ -858,6 +859,18 @@ def run_scenario(
                 # the cone is in `needed`, and a missing one there is refused
                 # above), so nothing moves it and there is nothing to evaluate.
                 pass
+            elif defn.accumulates is not None:
+                # Roadmap S26: a Form R stock's steady state is Little's law,
+                # `S* = Σ inflow / h`, and a sustained change moves it from
+                # one equilibrium to the other. (Form F has none and was
+                # refused before propagation.)
+                if any(p in deltas for p in parents):
+                    acc = defn.accumulates
+                    base = {p: base_vec(p, node) for p in parents}
+                    moved = {
+                        p: base[p] + deltas.get(p, 0.0) * edge_scale[(p, node)] for p in parents
+                    }
+                    d = d + _steady_level(acc, moved) - _steady_level(acc, base)
             elif defn.formula:
                 # The identity holds at the node's grain: finer flow parents
                 # enter as their per-child-period sum (baseline and delta
@@ -1156,6 +1169,10 @@ def run_scenario(
         if window_basis.get(node) is not None:
             entry["window_aggregate"] = window_basis[node]
             entry["window_aggregate_reason"] = window_basis_reason[node]
+        acc = dag.nodes[node]["definition"].accumulates
+        if acc is not None and acc.exit_rate is not None and node not in intervened:
+            entry["steady_state"] = _steady_state_entry(dag, node, acc, base_mu, mc, edge_scale)
+            warnings.append(_equilibrium_warning(node, entry["steady_state"]))
         nodes_out[node] = entry
 
     _refuse_non_finite(nodes_out)
@@ -1181,6 +1198,111 @@ def run_scenario(
         "caveats": COLD_START_CAVEATS if cold_start else CAVEATS,
     }
     return result
+
+
+def _steady_level(acc: Any, values: Dict[str, np.ndarray]) -> np.ndarray:
+    """A Form R stock's steady state, `S* = Σ inflow / h` (Little's law), from
+    per-draw inflow and exit-rate values at the stock's grain."""
+    inflow = sum(values[p] for p in acc.inflows)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.asarray(inflow / values[acc.exit_rate], dtype=float)
+
+
+def _refuse_stock_without_steady_state(dag, order, affected, base_mu) -> None:
+    """Refuse, by name, a scenario that moves an accumulating stock that has
+    no steady state to move to (roadmap S26, design §3.8).
+
+    A what-if here is steady-state: a sustained change, propagated to where
+    the tree settles. A Form R stock settles at `Σ inflow / h`. A Form F stock
+    does not settle at all: with no exit rate pulling it back, a sustained
+    change in its net flow adds the same amount every period, for ever, and
+    the "steady-state delta" is infinite. Propagating any finite number would
+    be a confident wrong one, so the scenario is refused with the remedy.
+    """
+    for node in order:
+        defn = dag.nodes[node]["definition"]
+        acc = defn.accumulates
+        if acc is None:
+            continue
+        moved = sorted(set(dag.predecessors(node)) & affected)
+        if not moved:
+            continue
+        if acc.exit_rate is None:
+            raise ValueError(
+                f"Cannot simulate this scenario: it moves {', '.join(moved)}, a flow "
+                f"of '{node}', which accumulates its flows with no exit rate (Form F). "
+                "Such a stock has no steady state: a sustained change in its net flow "
+                "adds the same amount every period without limit, so there is no "
+                "level to report. Intervene on the stock itself, or declare its "
+                "`exit_rate` (Form R) if what leaves it is a share of what is there, "
+                "which gives it an equilibrium (`docs/model.md`, Accumulating stocks)."
+            )
+        h = base_mu.get(acc.exit_rate)
+        if h is None or not np.isfinite(h) or h <= 0.0:
+            raise ValueError(
+                f"Cannot simulate this scenario: '{node}' settles at Σ inflow / exit "
+                f"rate, and its exit rate '{acc.exit_rate}' is {h} over the baseline "
+                "window, so it has no steady state to move from. Choose a baseline "
+                "window in which items leave the stock."
+            )
+
+
+def _steady_state_entry(dag, node, acc, base_mu, mc, edge_scale) -> Dict[str, Any]:
+    """What a scenario reader needs about a Form R stock beside its delta.
+
+    The simulated value is an equilibrium, and the stock reaches it slowly: it
+    closes `1 − 1/e` of the distance every `e_folding_periods`. For a stock
+    that turns over every few weeks that is weeks; for a subscriber base
+    churning 2% a month it is about four years, and a steady state that far
+    off describes a business nobody will see this year (design §3.8). Both
+    equilibria are reported, because the observed baseline is not one: a
+    stock mid-transient sits away from `Σ inflow / h` and the delta is from
+    equilibrium to equilibrium.
+    """
+    grain = dag.nodes[node]["definition"].grain
+    h = acc.exit_rate
+
+    def scaled(p: str, value: float) -> float:
+        return float(value) * edge_scale[(p, node)]
+
+    base = {p: scaled(p, base_mu[p]) for p in dag.predecessors(node)}
+    moved = {p: base[p] + scaled(p, float(mc[p].mean()) if p in mc else 0.0) for p in base}
+    out: Dict[str, Any] = {"grain": grain}
+    for label, vals in (("baseline", base), ("simulated", moved)):
+        inflow = sum(vals[p] for p in acc.inflows)
+        state = steady_state(inflow, vals[h])
+        out[label] = {
+            "level": state["level"],
+            "exit_rate": vals[h],
+            "e_folding_periods": state["e_folding_periods"],
+            "periods_to_95pct": (
+                None
+                if state["e_folding_periods"] is None
+                else float(math.log(20.0) * state["e_folding_periods"])
+            ),
+        }
+    return out
+
+
+def _equilibrium_warning(node: str, steady: Dict[str, Any]) -> Dict[str, str]:
+    """The sentence a reader of the scenario panel sees beside the stock."""
+    sim = steady["simulated"]
+    grain = steady["grain"]
+    if sim["e_folding_periods"] is None:
+        detail = (
+            f"'{node}' is an accumulating stock, and its simulated exit rate "
+            f"({sim['exit_rate']:.3g}) is not a proportion between 0 and 1, so it has "
+            "no time to equilibrium. Treat its simulated value as undefined."
+        )
+    else:
+        detail = (
+            f"'{node}' is an accumulating stock: its simulated value is the steady "
+            f"state Σ inflow / exit rate (Little's law), which it approaches with an "
+            f"e-folding time of {sim['e_folding_periods']:.1f} {grain}s and reaches "
+            f"95% of the way in about {sim['periods_to_95pct']:.0f} {grain}s. Its "
+            "baseline is the observed mean, which need not be an equilibrium."
+        )
+    return {"kind": "time_to_equilibrium", "metric": node, "detail": detail}
 
 
 def _baseline_draws(name: str, defn, rng: np.random.Generator, n_draws: int) -> np.ndarray:
