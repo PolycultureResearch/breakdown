@@ -45,7 +45,14 @@ from .attribution import attribution_items, attribution_window
 from .fitcache import DEFAULT_TRACE_CACHE_BYTES, FitStore, fit_key
 from .loader import TreeSpec, WorldSeries, load_world, plan_tree
 from .slicescore import slice_items
-from .truth import Measured, analysis_window, map_root, onset_of, pick_target, read_twin_summary
+from .truth import (
+    Measured,
+    analysis_window,
+    map_roots,
+    onset_of,
+    pick_target,
+    read_twin_summary,
+)
 from .windows import horizons_for, window_starts
 from .worldset import World, WorldSet, load_world_set
 
@@ -56,7 +63,9 @@ ROW_FORMAT_VERSION = 1
 # set's cross-seed effects, 5 adds the truth basis, the set's alignment flag and
 # the target's measured change. Calibration jobs keep their keys.
 # 6 adds `slices` (slice localization, Q4), 7 their rank by |excess|.
-SINGLE_ROW_FORMAT_VERSION = 7
+# 8 adds the acceptable roots (schema 3): `rank` is the best-placed acceptable
+# root's, `rank_primary` the primary's, and a target never is an acceptable root.
+SINGLE_ROW_FORMAT_VERSION = 8
 
 DEV_SEEDS = tuple(range(0, 5))
 HELD_OUT_SEEDS = tuple(range(5, 10))
@@ -199,10 +208,13 @@ def select_singles(
         if record.get("kind") != "rate":
             described[name] = {"class": "data_quality"}
             continue
-        mapping = map_root(dag, plan, record, measured_for(worldset, w, record, verdict_column))
+        roots = map_roots(dag, plan, record, measured_for(worldset, w, record, verdict_column))
+        mapping = roots[0].mapping
         described[name] = {
             "class": mapping.status,
             "root_metric": record.get("root_metric"),
+            "root_metrics": [r.metric for r in roots],
+            "acceptable_roots": [r.describe() for r in roots],
             "root_metric_rate": record.get("root_metric_rate"),
             "root_slice": record.get("root_slice") or {},
             "truth": mapping.truth,
@@ -578,7 +590,7 @@ def run_single(lw, job, run, writer, common) -> None:
 
     from breakdown.grains import floor_period
 
-    from .scoring import innovation, node_windows, propagate, rank_of
+    from .scoring import innovation, node_windows, propagate
 
     dag, data, plan = lw.dag, lw.data, lw.plan
     record = common["truth"][0]
@@ -593,15 +605,27 @@ def run_single(lw, job, run, writer, common) -> None:
         writer.emit("skipped", {**base, "reason": "data_quality", "detail": record.get("kind")})
         return
     measured = common["measured"]
-    mapping = map_root(dag, plan, record, measured)
+    roots = map_roots(dag, plan, record, measured)
+    mapping = roots[0].mapping  # the primary: Q2, Q4 and Q5 are asked of it
+    alternates = [r for r in roots[1:] if r.mapping.on_tree]
     base.update(
         root_node=mapping.root_node,
         truth=mapping.truth,
         mapping=mapping.status,
         mapping_note=mapping.note,
+        root_metrics=[r.metric for r in roots],
     )
     if not mapping.on_tree:
-        writer.emit("localization", {**base, "status": "off_tree"})
+        # The primary is the mechanism the generator planted; a tree that holds
+        # only another acceptable root is recorded, not scored through it.
+        writer.emit(
+            "localization",
+            {
+                **base,
+                "status": "off_tree",
+                "alternate_roots_on_tree": [r.metric for r in alternates],
+            },
+        )
         return
 
     fit_rows: list[dict] = []
@@ -645,7 +669,9 @@ def run_single(lw, job, run, writer, common) -> None:
             )
 
     # §5.3: rank the root among the nodes upstream of the top metric reached.
-    target, basis = pick_target(dag, plan, record, mapping.truth, measured)
+    target, basis = pick_target(
+        dag, plan, record, mapping.truth, measured, alternates=[r.mapping.truth for r in alternates]
+    )
     if target is None:
         writer.emit("localization", {**base, "status": "no_target", "detail": basis})
     else:
@@ -687,6 +713,7 @@ def run_single(lw, job, run, writer, common) -> None:
             ),
         }
         truth = set(mapping.truth)
+        acceptable = truth.union(*(r.mapping.truth for r in alternates))
         truth_z = max((abs(z[t]) for t in truth if z.get(t) is not None), default=None)
         shared = {
             **base,
@@ -697,6 +724,7 @@ def run_single(lw, job, run, writer, common) -> None:
             "role": role_of(dag, mapping.truth[0]),
             "n_scope": len(scope),
             "truth_abs_z": truth_z,
+            "acceptable_roots": [r.describe() for r in roots],
         }
         for method, ranking in rankings.items():
             first = ranking[0] if ranking else None
@@ -710,7 +738,7 @@ def run_single(lw, job, run, writer, common) -> None:
                     **shared,
                     "status": status,
                     "method": method,
-                    "rank": rank_of(ranking, truth),
+                    **root_ranks(ranking, roots),
                     "n_ranked": len(ranking),
                     "first": first,
                     "first_abs_z": first_z,
@@ -730,6 +758,7 @@ def run_single(lw, job, run, writer, common) -> None:
                     "window_start": str(windows[n][0].date()),
                     "window_end": str(windows[n][1].date()),
                     "is_truth": n in truth,
+                    "is_acceptable_root": n in acceptable,
                     "contribution": _finite(contrib.get(n)),
                     "departure": _finite(departure),
                     **_score_row(i),
@@ -749,7 +778,8 @@ def run_single(lw, job, run, writer, common) -> None:
             )
         else:
             twin = common["load_twin"]()
-            for item in attribution_items(lw, twin, attr_rca, mapping.truth, target, measured):
+            attr_truth = attribution_truth(dag, mapping.truth, alternates, target)
+            for item in attribution_items(lw, twin, attr_rca, attr_truth, target, measured):
                 writer.emit(
                     "attribution",
                     {
@@ -758,6 +788,7 @@ def run_single(lw, job, run, writer, common) -> None:
                         "status": "ok",
                         "attribution_start": attr_window[0],
                         "attribution_end": attr_window[1],
+                        "attribution_truth": attr_truth,
                         **item,
                     },
                 )
@@ -795,6 +826,53 @@ def run_single(lw, job, run, writer, common) -> None:
                 **f,
             },
         )
+
+
+def root_ranks(ranking: list[str], roots) -> dict[str, Any]:
+    """Q3's rank fields for one ranking. `rank` is the best-placed acceptable
+    root's (a hit at k when any acceptable root is in the top k), `hit_root`
+    the metric that placed it (the earlier root on a tie); `rank_primary` is
+    the primary's alone, the number every scoreboard before schema 3 reported.
+    `all_roots_top3` asks it of every acceptable root on this tree; a root the
+    tree does not hold is not counted against it, one outside the target's
+    scope is."""
+    from .scoring import rank_of
+
+    ranks = [
+        {
+            **r.describe(),
+            "rank": rank_of(ranking, set(r.mapping.truth)) if r.mapping.on_tree else None,
+        }
+        for r in roots
+    ]
+    placed = [(x["rank"], i) for i, x in enumerate(ranks) if x["rank"] is not None]
+    best = min(placed) if placed else None
+    on_tree = [x for r, x in zip(roots, ranks) if r.mapping.on_tree]
+    return {
+        "rank": None if best is None else best[0],
+        "hit_root": None if best is None else ranks[best[1]]["metric"],
+        "rank_primary": ranks[0]["rank"],
+        "root_ranks": ranks,
+        "all_roots_top3": bool(on_tree)
+        and all(x["rank"] is not None and x["rank"] <= 3 for x in on_tree),
+    }
+
+
+def attribution_truth(dag, primary: list[str], alternates, target: str) -> list[str]:
+    """The roots Q5 scores the path from: the primary's truth, unless the
+    target is not downstream of it (only when the target was chosen under the
+    other acceptable roots), and then theirs that reach the target."""
+    import networkx as nx
+
+    if any(nx.has_path(dag, t, target) and t != target for t in primary):
+        return list(primary)
+    reach = [
+        t
+        for r in alternates
+        for t in r.mapping.truth
+        if t != target and nx.has_path(dag, t, target)
+    ]
+    return list(dict.fromkeys(reach)) or list(primary)
 
 
 def _rca(dag, data, fits, target, window):

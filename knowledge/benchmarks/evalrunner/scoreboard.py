@@ -234,10 +234,29 @@ def localization_rows(rows, seed_of, vertical) -> list[dict]:
     if df.empty or "method" not in df:
         return out
     df = df[df["method"].notna()].copy()
-    ranked = df["rank"].notna()
-    df["top1"] = (df["rank"] == 1).astype(float)
-    df["top3"] = (df["rank"] <= 3).astype(float)
-    df["reciprocal_rank"] = np.where(ranked, 1.0 / df["rank"].where(ranked, 1.0), 0.0)
+    # `rank` is the best-placed acceptable root's (schema 3); `rank_primary`
+    # the primary's alone. Rows written before schema 3 had one root, so
+    # their primary rank is their rank, and every acceptable root is it.
+    df["rank"] = pd.to_numeric(df["rank"], errors="coerce")
+    for col in ("rank_primary", "all_roots_top3", "root_ranks"):
+        if col not in df:
+            df[col] = None
+    new = df["root_ranks"].map(lambda v: isinstance(v, list))
+    primary = pd.to_numeric(df["rank_primary"], errors="coerce").where(new, df["rank"])
+    all_top3 = df["all_roots_top3"].where(new, df["rank"] <= 3)
+    for suffix, rank in (("", df["rank"]), ("_primary", primary)):
+        ranked = rank.notna()
+        df["top1" + suffix] = (rank == 1).astype(float)
+        df["top3" + suffix] = (rank <= 3).astype(float)
+        df["reciprocal_rank" + suffix] = np.where(ranked, 1.0 / rank.where(ranked, 1.0), 0.0)
+    df["all_roots_top3"] = all_top3.astype(bool).astype(float)
+    # How many acceptable roots this tree holds, for the reader to see where
+    # `top1` and `top1_primary` can differ at all.
+    df["acceptable_roots_on_tree"] = df["root_ranks"].map(
+        lambda rr: (
+            float(sum(x["mapping"] != "off_tree" for x in rr)) if isinstance(rr, list) else 1.0
+        )
+    )
     first_z = pd.to_numeric(df["first_abs_z"], errors="coerce")
     # A first place the reader has no reason to trust: its own |z| under 2.
     df["first_place_lacks_evidence"] = (~(first_z >= EVIDENCE_Z)).astype(float)
@@ -251,6 +270,11 @@ def localization_rows(rows, seed_of, vertical) -> list[dict]:
         "reciprocal_rank",
         "top1_with_evidence",
         "first_place_lacks_evidence",
+        "top1_primary",
+        "top3_primary",
+        "reciprocal_rank_primary",
+        "all_roots_top3",
+        "acceptable_roots_on_tree",
     )
     for (method, role), g in _with_all(df).groupby(["method", "role"]):
         for metric in metrics:
@@ -645,6 +669,10 @@ def build_scoreboard(run_dir: str | Path) -> dict[str, Any]:
                     "mapping": r.get("mapping"),
                     "target": r.get("target"),
                     "basis": r.get("target_basis"),
+                    # Schema 3: every acceptable root, primary first, and the
+                    # one the innovation ranking placed best.
+                    "root_metrics": r.get("root_metrics") or [r.get("root_metric")],
+                    "hit_root": r.get("hit_root"),
                 }
                 for r in localization
                 if r.get("method") == "innovation_contribution"
@@ -838,7 +866,11 @@ def _targets(run: dict[str, Any]) -> list[str]:
     for anomaly, seeds in sorted(by_anomaly.items()):
         first = seeds[0][1]
         picks = ", ".join(f"s{seed}: `{t['target']}` ({t['basis']})" for seed, t in seeds)
-        out.append(f"- `{anomaly}`: root {first['truth']} ({first['mapping']}); target {picks}")
+        roots = first.get("root_metrics") or []
+        also = f"; acceptable roots {roots}" if len(roots) > 1 else ""
+        out.append(
+            f"- `{anomaly}`: root {first['truth']} ({first['mapping']}){also}; target {picks}"
+        )
     return out
 
 
@@ -1071,6 +1103,20 @@ def _render_vertical(rows: list[dict]) -> list[str]:
             "anomaly reaches only one node below its root, first of one is not a finding.",
             "",
         ]
+        # Where some world accepts more than one root, the primary-only scores
+        # (what every scoreboard before schema 3 reported) are shown beside.
+        multi = any(
+            (v or 0) > 1
+            for r in loc
+            if r["metric"] == "acceptable_roots_on_tree"
+            for v in r["units"].values()
+        )
+        if multi:
+            out += [
+                "Some worlds accept more than one root: top-1 and top-3 count a hit on any "
+                "acceptable root; the primary columns count the primary alone.",
+                "",
+            ]
         body = []
         methods = [
             "innovation_contribution",
@@ -1094,6 +1140,15 @@ def _render_vertical(rows: list[dict]) -> list[str]:
                         _cell(g("top1_with_evidence"), pct=True),
                         _cell(g("first_place_lacks_evidence"), pct=True),
                     ]
+                    + (
+                        [
+                            _cell(g("top1_primary"), pct=True),
+                            _cell(g("top3_primary"), pct=True),
+                            _cell(g("all_roots_top3"), pct=True),
+                        ]
+                        if multi
+                        else []
+                    )
                 )
         out += _table(
             [
@@ -1106,7 +1161,8 @@ def _render_vertical(rows: list[dict]) -> list[str]:
                 "mean reciprocal rank",
                 "top-1 with evidence",
                 "first place lacks evidence",
-            ],
+            ]
+            + (["top-1 (primary)", "top-3 (primary)", "all roots top-3"] if multi else []),
             body,
         )
 

@@ -55,8 +55,11 @@ from evalrunner.scoreboard import (  # noqa: E402
 )
 from evalrunner.truth import (  # noqa: E402
     Measured,
+    TruthContradiction,
+    acceptable_root_metrics,
     analysis_window,
     map_root,
+    map_roots,
     onset_of,
     pick_target,
 )
@@ -108,9 +111,16 @@ def _set_version(root, version):
 
 def test_unknown_schema_version_is_refused_by_number(tmp_path):
     root = arithmetic_world_set(tmp_path)
-    _set_version(root, 3)
-    with pytest.raises(WorldSetError, match="schema_version 3"):
+    _set_version(root, 4)
+    with pytest.raises(WorldSetError, match="schema_version 4.*reads 2 or 3"):
         load_world_set(root)
+
+
+def test_a_schema_3_set_is_read_and_a_schema_2_set_still_is(tmp_path):
+    root = arithmetic_world_set(tmp_path)
+    assert load_world_set(root).schema_version == 2
+    _set_version(root, 3)
+    assert load_world_set(root).schema_version == 3
 
 
 def test_a_version_1_set_is_refused_up_front_unless_asked_for_by_name(tmp_path):
@@ -1017,6 +1027,14 @@ def test_a_run_goes_from_manifest_to_scoreboard_and_resumes_without_refitting(tm
     # The planted root is found, with evidence, by the innovation ranking.
     top1 = rows[("Q3 localization", "top1", "innovation_contribution", "all")]
     assert top1["value"] == 1.0 and top1["n_seeds"] == 1
+    # A schema 2 world has one acceptable root: the primary-only score is the same.
+    assert (
+        rows[("Q3 localization", "top1_primary", "innovation_contribution", "all")]["value"] == 1.0
+    )
+    loc = [json.loads(line) for line in (out / "rows" / "localization.0of1.jsonl").open()]
+    first = next(r for r in loc if r["method"] == "innovation_contribution")
+    assert (first["rank"], first["rank_primary"], first["hit_root"]) == (1, 1, "signup_rate")
+    assert first["root_ranks"][0]["rank"] == 1 and first["all_roots_top3"] is True
     assert (
         rows[("Q3 localization", "top1_with_evidence", "innovation_evidence", "rate")]["value"]
         == 1.0
@@ -1037,3 +1055,204 @@ def test_a_run_goes_from_manifest_to_scoreboard_and_resumes_without_refitting(tm
 
     # A different shard layout finds the same jobs done.
     assert run_shard(out, (1, 3), log=lambda *a, **k: None) == 0
+
+
+# ---------------------------------------------------------------------------
+# Several acceptable roots (world-set schema 3)
+# ---------------------------------------------------------------------------
+def test_a_schema_2_record_has_its_root_metric_as_its_one_acceptable_root(mapping):
+    dag, plan = mapping
+    rec = record("churned", moved=["churned", "churn_rate"])
+    assert acceptable_root_metrics(rec) == ["churned"]
+    (root,) = map_roots(dag, plan, rec)
+    assert root.primary and root.confirmed is None
+    assert root.mapping == map_root(dag, plan, rec)
+
+
+@pytest.mark.parametrize(
+    "roots", [["revenue", "churned"], ["churned", "churned"], []], ids=["order", "repeat", "empty"]
+)
+def test_root_metrics_that_contradict_root_metric_are_refused(roots):
+    with pytest.raises(TruthContradiction, match="must start with root_metric 'churned'"):
+        acceptable_root_metrics(record("churned", root_metrics=roots))
+
+
+def test_each_acceptable_root_is_mapped_at_the_records_slice(mapping):
+    """The rate and mix rules describe the primary; another root is its own
+    metric, at the record's slice when a node is bound there, else its total,
+    and a root the tree cannot hold is off-tree, never forced."""
+    dag, plan = mapping
+    rec = record(
+        "churn_rate",
+        {"channel": "paid_social"},
+        root_metrics=["churn_rate", "sessions", "page_load_time"],
+        root_metrics_confirmed={"churn_rate": True, "sessions": False},
+    )
+    primary, sessions, offtree = map_roots(dag, plan, rec)
+    assert primary.primary and primary.mapping.truth == ["churn_rate"]
+    assert not sessions.primary
+    assert (sessions.mapping.status, sessions.mapping.truth) == ("on_tree_slice", ["paid_sessions"])
+    assert offtree.mapping.status == "off_tree" and not offtree.mapping.on_tree
+    assert [r.confirmed for r in (primary, sessions, offtree)] == [True, False, None]
+
+
+def test_the_target_is_downstream_of_the_primary_and_never_an_acceptable_root(mapping):
+    dag, plan = mapping
+    rec = record("churn_rate", moved=["churn_rate", "churned", "revenue"])
+    assert pick_target(dag, plan, rec, ["churn_rate"], alternates=[["churned"]]) == (
+        "revenue",
+        "twin_moved",
+    )
+    # Alone, the primary's deepest moved descendant is `churned`; as an
+    # acceptable root it is a cause to rank, so the target moves past it.
+    rec = record("churn_rate", moved=["churn_rate", "churned"])
+    assert pick_target(dag, plan, rec, ["churn_rate"])[0] == "churned"
+    assert pick_target(dag, plan, rec, ["churn_rate"], alternates=[["churned"]]) == (
+        "revenue",
+        "fallback_deepest_descendant",
+    )
+    # An off-tree alternate (no truth nodes) changes nothing.
+    assert pick_target(dag, plan, rec, ["churn_rate"], alternates=[[]]) == ("churned", "twin_moved")
+
+
+def test_with_no_descendant_of_the_primary_the_target_is_a_common_descendant_of_the_others(
+    mapping,
+):
+    dag, plan = mapping
+    rec = record("revenue", moved=["churned"])
+    assert pick_target(dag, plan, rec, ["revenue"], alternates=[["base"], ["churn_rate"]]) == (
+        "churned",
+        "common_descendant_of_alternates:twin_moved",
+    )
+    # `churn_rate` and `paid_sessions` share only `revenue`, which is a root here.
+    target, why = pick_target(
+        dag, plan, rec, ["revenue"], alternates=[["churn_rate"], ["paid_sessions"]]
+    )
+    assert target is None and "share" in why
+
+
+def _roots(mapping, *metrics):
+    dag, plan = mapping
+    return map_roots(dag, plan, record(metrics[0], root_metrics=list(metrics)))
+
+
+def test_q3_is_a_hit_on_any_acceptable_root_and_records_every_roots_rank(mapping):
+    from evalrunner.runner import root_ranks
+
+    roots = _roots(mapping, "churn_rate", "base", "page_load_time")
+    got = root_ranks(["paid_sessions", "base", "other_sessions", "churn_rate"], roots)
+    assert (got["rank"], got["hit_root"], got["rank_primary"]) == (2, "base", 4)
+    assert [(r["metric"], r["rank"]) for r in got["root_ranks"]] == [
+        ("churn_rate", 4),
+        ("base", 2),
+        ("page_load_time", None),
+    ]
+    assert got["all_roots_top3"] is False  # the primary is fourth
+
+    # Both on-tree roots in the top three; the off-tree one is not held against it.
+    got = root_ranks(["churn_rate", "paid_sessions", "base"], roots)
+    assert (got["rank"], got["hit_root"], got["all_roots_top3"]) == (1, "churn_rate", True)
+
+    # A miss: no acceptable root is ranked at all.
+    got = root_ranks(["paid_sessions", "other_sessions"], roots)
+    assert (got["rank"], got["hit_root"], got["rank_primary"], got["all_roots_top3"]) == (
+        None,
+        None,
+        None,
+        False,
+    )
+
+
+def test_one_root_ranks_exactly_as_before(mapping):
+    from evalrunner.runner import root_ranks
+    from evalrunner.scoring import rank_of
+
+    (root,) = _roots(mapping, "churn_rate")
+    for ranking in (["base", "paid_sessions", "churn_rate"], ["base", "churn_rate"], ["base"]):
+        got = root_ranks(ranking, [root])
+        assert got["rank"] == got["rank_primary"] == rank_of(ranking, {"churn_rate"})
+        assert got["all_roots_top3"] == (got["rank"] is not None and got["rank"] <= 3)
+
+
+def test_attribution_scores_the_primary_unless_the_target_is_not_below_it(mapping):
+    from evalrunner.runner import attribution_truth
+
+    dag, _ = mapping
+    primary, base = _roots(mapping, "churn_rate", "base")
+    assert attribution_truth(dag, ["churn_rate"], [base], "revenue") == ["churn_rate"]
+    # A target chosen under the other roots: theirs that reach it.
+    assert attribution_truth(dag, ["revenue"], [base], "churned") == ["base"]
+
+
+def _q3_row(world, seed, rank, **extra):
+    return {
+        "world": world,
+        "seed": seed,
+        "method": "innovation_contribution",
+        "role": "rate",
+        "rank": rank,
+        "n_ranked": 5,
+        "first_abs_z": 3.0,
+        **extra,
+    }
+
+
+def test_the_scoreboard_keeps_the_primary_only_score_beside_the_any_root_one():
+    """w0 accepts two roots and ranks the second first, the primary fourth;
+    w1 is a row written before schema 3, whose rank is its primary's."""
+    from evalrunner.scoreboard import _render_vertical, localization_rows
+
+    ranks = [
+        {"metric": "a", "mapping": "on_tree", "rank": 4},
+        {"metric": "b", "mapping": "on_tree", "rank": 1},
+        {"metric": "c", "mapping": "off_tree", "rank": None},
+    ]
+    rows = [
+        _q3_row("w0", 0, 1, rank_primary=4, hit_root="b", root_ranks=ranks, all_roots_top3=False),
+        _q3_row("w1", 1, 2),
+    ]
+    out = localization_rows(rows, {"w0": 0, "w1": 1}, "v")
+    got = {r["metric"]: r["units"] for r in out if r["role"] == "all"}
+    assert got["top1"] == {"w0": 1.0, "w1": 0.0}
+    assert got["top1_primary"] == {"w0": 0.0, "w1": 0.0}
+    assert got["top3_primary"] == {"w0": 0.0, "w1": 1.0}
+    assert got["reciprocal_rank_primary"] == {"w0": 0.25, "w1": 0.5}
+    assert got["all_roots_top3"] == {"w0": 0.0, "w1": 1.0}
+    assert got["acceptable_roots_on_tree"] == {"w0": 2.0, "w1": 1.0}
+    assert "top-1 (primary)" in "\n".join(_render_vertical(out))
+    # A board with one root per world renders the table it always did.
+    single = localization_rows([_q3_row("w1", 1, 2)], {"w1": 1}, "v")
+    assert "top-1 (primary)" not in "\n".join(_render_vertical(single))
+
+
+def _with_root_metrics(root, roots, version=3):
+    ws = load_world_set(root)
+    world = ws.world("fixture.baseline.s0.only.rate_drop")
+    truth = json.loads(world.ground_truth.read_text())
+    truth[0]["root_metrics"] = roots
+    truth[0]["root_metrics_confirmed"] = {m: True for m in roots}
+    world.ground_truth.write_text(json.dumps(truth))
+    _set_version(root, version)
+
+
+def test_a_plan_names_every_acceptable_root_and_reads_schema_2_as_one(tmp_path):
+    engine = {"commit": "test", "key": "test"}
+    tree = tmp_path / "tree.yml"
+    tree.write_text(E2E_TREE)
+    old = e2e_world_set(tmp_path / "v2")
+    single = plan_run(old, tree, max_windows=1, engine=engine)["singles"]["rate_drop"]
+    assert single["root_metrics"] == ["signup_rate"] and single["truth"] == ["signup_rate"]
+
+    new = e2e_world_set(tmp_path / "v3")
+    _with_root_metrics(new, ["signup_rate", "visits"])
+    run = plan_run(new, tree, max_windows=1, engine=engine)
+    single = run["singles"]["rate_drop"]
+    assert run["manifest"]["schema_version"] == 3
+    assert single["root_metrics"] == ["signup_rate", "visits"]
+    assert single["truth"] == ["signup_rate"]  # the primary, as before
+    assert [r["truth"] for r in single["acceptable_roots"]] == [["signup_rate"], ["visits"]]
+
+    bad = e2e_world_set(tmp_path / "bad")
+    _with_root_metrics(bad, ["visits", "signup_rate"])
+    with pytest.raises(TruthContradiction):
+        plan_run(bad, tree, max_windows=1, engine=engine)
