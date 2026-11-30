@@ -532,3 +532,43 @@ def test_a_form_f_stock_fits_its_identity_residual():
     assert fit.parents == []
     assert fit.diagnostics.get("fitted_quantity") in (None, "formula_residual")
     assert fit.y_std > 0
+
+
+# --- MCP shaping ------------------------------------------------------------
+
+
+def test_mcp_keeps_the_replay_and_says_how_to_read_it_only_where_it_applies():
+    from breakdown.mcp.shaping import (
+        RCA_HOW_TO_READ,
+        WHATIF_HOW_TO_READ,
+        compact_rca,
+        rca_how_to_read,
+        round_floats,
+        whatif_how_to_read,
+    )
+
+    _, _, out = rca(FORM_R + VALUE_CHILD, world(stall=1.6), target="pipeline_value")
+    compact = round_floats(compact_rca(out))
+    node = compact["nodes"]["open_deals"]
+    assert node["accumulation"]["form"] == "rate" and "baselines" not in node["accumulation"]
+    assert {c["parent"]: c["path"] for c in node["contributions"]} == {
+        "leads": "inflow",
+        "deal_exit_rate": "exit_rate",
+    }
+    assert "momentum" in node["components"]
+    assert "path" not in compact["nodes"]["pipeline_value"]["contributions"][0]
+    guide = rca_how_to_read(out)
+    assert "`open_deals` is an identity of its flows" in guide
+    assert "zero by construction" in guide
+    json.dumps(compact, allow_nan=False)
+    # Absent the field, the guide is the static one.
+    _, _, plain = rca(FORM_F, world(), target="leads")
+    assert rca_how_to_read(plain) == RCA_HOW_TO_READ
+
+    parser, data = load_world(FORM_R, world())
+    sc = ScenarioRequest(
+        **BASELINE, interventions=[{"metric": "leads", "mode": "pct", "value": 0.1}]
+    )
+    result = run_scenario(parser.dag, data, {}, sc)
+    assert "`open_deals` accumulates its flows" in whatif_how_to_read("fitted", result)
+    assert whatif_how_to_read("fitted") == WHATIF_HOW_TO_READ

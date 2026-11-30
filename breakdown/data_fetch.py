@@ -1381,11 +1381,11 @@ class MockDataFetcher(BaseDataFetcher):
                 ),
                 np.zeros(len(idx)),
             )
-            net = np.nan_to_num(inflow - out)
+            net = inflow - out
             path = np.cumsum(net)
             start = max(10.0 * float(np.abs(inflow).mean() or 1.0), -float(path.min()) + 1.0)
             return start + path
-        h = np.clip(np.nan_to_num(arrs[acc.exit_rate], nan=0.2), 0.05, 0.6)
+        h = np.clip(arrs[acc.exit_rate], 0.05, 0.6)
         level = float(inflow[0] / h[0]) if h[0] else float(inflow[0])
         vals = np.empty(len(idx))
         for t in range(len(idx)):

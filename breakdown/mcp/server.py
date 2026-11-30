@@ -239,6 +239,20 @@ async def list_trees() -> Dict[str, Any]:
     )
 
 
+def _accumulates(metric) -> Dict[str, Any]:
+    """A stock's `accumulates:` block as an agent reads it (roadmap S26), with
+    the form and how the exit rate is derived spelled out rather than left to
+    be inferred from which keys are present."""
+    acc = metric.accumulates
+    out: Dict[str, Any] = {"form": acc.form, "inflows": list(acc.inflows)}
+    if acc.outflows:
+        out["outflows"] = list(acc.outflows)
+    if acc.exit_rate is not None:
+        out["exit_rate"] = acc.exit_rate
+        out["exit_rate_source"] = acc.exit_rate_source
+    return out
+
+
 @mcp.tool()
 @_surface_refusals
 async def get_tree(tree: Optional[str] = None) -> Dict[str, Any]:
@@ -280,6 +294,10 @@ async def get_tree(tree: Optional[str] = None) -> Dict[str, Any]:
             entry["parents"] = m.parents
         if m.formula:
             entry["formula"] = m.formula
+        if m.accumulates is not None:
+            entry["accumulates"] = _accumulates(m)
+        if m.exit_rate_of:
+            entry["exit_rate_of"] = m.exit_rate_of
         if m.description:
             entry["description"] = m.description
         if m.lags:
@@ -332,6 +350,12 @@ async def explain_metric(name: str, tree: Optional[str] = None) -> Dict[str, Any
         definition["description"] = metric.description
     if metric.formula:
         definition["formula"] = metric.formula
+    # Roadmap S26: a stock's identity, or the stock an engine-derived exit
+    # rate belongs to.
+    if metric.accumulates is not None:
+        definition["accumulates"] = _accumulates(metric)
+    if metric.exit_rate_of:
+        definition["exit_rate_of"] = metric.exit_rate_of
     if metric.parents:
         definition["parents"] = metric.parents
     if metric.lags:
@@ -641,6 +665,6 @@ async def run_whatif(
         state, run_scenario, state.parser.dag, state.data, state.traces, scenario
     )
     out = round_floats(compact_scenario(result))
-    out["how_to_read"] = whatif_how_to_read(result["mode"])
+    out["how_to_read"] = whatif_how_to_read(result["mode"], result)
     out["report_url"] = whatif_link(scenario.model_dump(exclude_defaults=True), tree=state.id)
     return out
