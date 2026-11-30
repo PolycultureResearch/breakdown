@@ -234,8 +234,9 @@ exits, which shows first in `open_deals` and later in `pipeline_age_days`,
 and an analyst reading the ranked list reaches the right conclusion from
 either. A record then names every acceptable root in `root_metrics`, primary
 first; `root_metric` and every `root_metric_*` / `root_effect` field describe
-the primary. A top-k hit is any acceptable root in the top k (§12, "Several
-acceptable roots").
+the primary. The roots are scored as one **truth cause group**, with
+`root_metrics[0]` the member expected to lead it: the group's rank, and
+whether its leader leads (§12, "Several acceptable roots").
 
 **The target and its window.** The target is the deepest node downstream of
 the primary root whose metric the measured effects say moved; an acceptable
@@ -483,13 +484,17 @@ metric's value in each world. `diff` pairs two scoreboards on `units`.
 
 *Schema change, 2026-11-30 (acceptable roots).* Fields were added and none
 renamed. Q3 rows gain the metrics `top1_primary`, `top3_primary`,
-`reciprocal_rank_primary`, `all_roots_top3` and `acceptable_roots_on_tree`;
+`reciprocal_rank_primary`, `all_roots_top3`, `acceptable_roots_on_tree`,
+`group_top1`, `group_top3`, `group_reciprocal_rank`, `leader_leads`,
+`group_top1_and_leader`, `emitted_group_contains_leader` and
+`emitted_group_jaccard`;
 `top1`, `top3`, `reciprocal_rank` and `top1_with_evidence` now count a hit on
 any acceptable root, which on a one-root world (every schema 2 world) is the
 number they always were. `coverage.targets` entries gain `root_metrics` and
 `hit_root`; `singles` entries gain `root_metrics` and `acceptable_roots`.
 Raw `localization` rows gain `rank_primary`, `hit_root`, `root_ranks`,
-`all_roots_top3` and `acceptable_roots`; off-tree rows gain
+`all_roots_top3`, `acceptable_roots`, `group_rank`, `group_first_member`,
+`leader_leads` and `emitted_groups`; off-tree rows gain
 `alternate_roots_on_tree`; `nodes` rows gain `is_acceptable_root`;
 `attribution` rows gain `attribution_truth`; every single-world row gains
 `root_metrics`. A diff against an older scoreboard pairs `top1` with `top1`;
@@ -688,7 +693,29 @@ accept more than one root. What each question does with them:
   primary is off this tree stays `off_tree` even when another root is on it
   (the off-tree row names those in `alternate_roots_on_tree`): the primary is
   the mechanism the generator planted, and Q2, Q4 and Q5 are asked of it.
-- *Q3.* `rank` is the best-placed acceptable root's, `hit_root` the metric
+- *Q3, scored as a group* (Devon, 2026-11-30: score the group rather than
+  accept any root, so a lenient grader cannot hide a ranking problem). The
+  group's members collapse into one entry of the ranked list; `group_rank`
+  is 1 + the non-members ranked above its best-placed member
+  (`group_first_member`), and gives `group_top1`, `group_top3` and
+  `group_reciprocal_rank`. `leader_leads` is whether that best-placed member
+  is the primary; `group_top1_and_leader` asks for both. By construction
+  `group_rank` equals the any-root `rank` below (everything above the
+  best-placed member is a non-member), so the strictness the group reading
+  adds is the leader. These are the headline Q3 columns of the markdown when
+  any world has more than one root on the tree; on a one-root world the
+  group is the root, `group_rank == rank`, and the table is as before.
+- *The engine's own groups.* When the RCA payload carries `cause_groups`
+  (time-and-correlated-causes design §4.3, §5.1; not emitted yet), each
+  localization row's `emitted_groups` records whether one emitted group
+  contains the leader (`contains_leader`, `leader_group_index`), that
+  group's Jaccard overlap with the truth group in node terms
+  (`leader_group_jaccard`), whether its `order` puts the leader first
+  (`leader_group_led_by_leader`), and the best overlap of any group
+  (`best_jaccard`). Without the field, `emitted_groups` is null. The
+  scoreboard carries `emitted_group_contains_leader` and
+  `emitted_group_jaccard`, empty until the engine emits groups.
+- *Q3, any root and primary.* `rank` is the best-placed acceptable root's, `hit_root` the metric
   that placed it (the earlier in `root_metrics` on a tie), and `root_ranks`
   every root's rank with its mapping and `root_metrics_confirmed` flag. A
   top-k hit is `rank <= k`. `rank_primary` is the primary's alone, kept so
