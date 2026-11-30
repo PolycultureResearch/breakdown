@@ -1,7 +1,11 @@
 # Time and correlated causes in RCA: accumulation, onset, and surprises that move together
 
-**Status:** design, nothing built. Opened 2026-11-30 from the Meridian
-`legal_backlog` evaluation case. It sits beside
+**Status:** phases 1 and 2 built 2026-11-30 (roadmap S26, branch
+`feat/s26-accumulation`): `accumulates:` in both forms, load-time
+verification, the window-over-window decomposition and the what-if steady
+state. Devon's decisions on §9's questions are recorded there; where they
+changed this document, the text says so. Phases 3 to 7 are design only.
+Opened 2026-11-30 from the Meridian `legal_backlog` evaluation case. It sits beside
 [`innovation_rca_design.md`](innovation_rca_design.md) and uses its
 vocabulary: a node's **innovation** is what it did minus what its own model
 predicted given what its parents actually did. Most of what follows assumes
@@ -212,7 +216,7 @@ niche.
 *Form F (flows)*, the linear bookkeeping identity:
 
 ```yaml
-# Proposed syntax. Not accepted by the parser today.
+# Accepted since S26 (2026-11-30).
 - name: open_deals
   source: meridian.metrics.open_deals
   grain: week
@@ -230,7 +234,7 @@ depends on the stock, which holds for Meridian (`closed_deals` is built from
 *Form R (rate)*, the exit-rate identity:
 
 ```yaml
-# Proposed syntax. Not accepted by the parser today.
+# Accepted since S26 (2026-11-30).
 - name: open_deals
   source: meridian.metrics.open_deals
   grain: week
@@ -238,14 +242,18 @@ depends on the stock, which holds for Meridian (`closed_deals` is built from
   accumulates:
     inflows: [leads]
     exit_rate: deal_exit_rate   # outflow[t] = exit_rate[t] · S[t−1]
+    outflows: [closed_deals]    # optional: derive the exit rate from these
 ```
 
 meaning `S[t] = S[t−1] · (1 − h[t]) + Σ inflows[t]` with `h = deal_exit_rate`.
+**As built (§9 Q2):** the engine derives `h` and adds `deal_exit_rate` to the
+tree itself; the author writes no SQL and does not declare the node.
 The outflow is no longer a separate parent, which is what keeps the static
 graph acyclic: a declared `closed_deals = open_deals × exit_rate` with a lag
 would put `open_deals` upstream of its own outflow. Form R can equally be
 written with a residence time `W = 1/h` (`residence: implied_cycle_weeks`),
-which is the Little's-law node being tested (§3.4).
+which is the Little's-law node being tested (§3.4). (Not built: the exit rate
+is the only parameterization S26 ships.)
 
 Form R is the one that produces a single specific root for `legal_backlog`:
 the stall *is* a fall in `h`. Form F produces a group of stage flows that all
@@ -277,7 +285,14 @@ still an identity on observed series, because `h[t]` is defined as
   fitted as a formula residual is fitted today, so a standing definitional
   mismatch lands in the level and a sudden one, such as Meridian's planted CRM
   sync gap, lands in the node's innovation, which is exactly the "identity
-  stopped holding" verdict of innovation RCA §4.1.
+  stopped holding" verdict of innovation RCA §4.1. **As built:** the check
+  warns rather than refuses (the data may be right and the declared flows
+  incomplete, and a refusal would stop the whole tree over one node), measures
+  the residual against the gross flow rather than the level, and, for an
+  implied exit rate, counts the periods where it leaves `[0, 1]`. The residual
+  is reported as the stock's measured `unexplained` in window-over-window RCA
+  and fitted on request (`POST /analyze`); innovation mode, which reads the
+  fitted residual, is phase 4.
 - At most 10 inflows plus outflows, the formula cap, though the attribution
   in §3.3 only needs a handful of players.
 
@@ -316,7 +331,10 @@ paths over a twelve-week span. Rule 4 forbids it, and the convention it would
 impose on the cross-period interactions has no meaning anyone would defend.
 "When did the gap accrue" is answered instead by the **accrual curve**: the
 actual path minus the baseline path, per period. It is exact, it is the
-departure's own time profile, and it feeds §3.6 and §3.7.
+departure's own time profile, and it feeds §3.6 and §3.7. **As built:** not
+shipped. It is a per-period series, and roadmap S10's placement rule
+(`test_no_per_node_payload_carries_a_series`) keeps series off per-node
+payloads; it belongs behind its own route, built with phase 3.
 
 **The carried-in term: a component, not a player.** There are two coherent
 ways to treat the stock's level at the start of the reference window.
@@ -864,8 +882,8 @@ Phases in dependency order. Costs are rough engineering sizes, not promises.
 | Phase | What | Depends on | Cost | Main risk |
 |---|---|---|---|---|
 | 0 | The two measurements in §7, and the toy of Appendix A extended to stage structure | nothing | a day | the identity does not close on Meridian, which would move Form R behind a data fix |
-| 1 | Accumulation Form F: parser, load-time verification, residual fit, window-over-window decomposition with momentum, accrual curve | nothing | medium | authoring friction (units, period-end stocks) on real trees |
-| 2 | Accumulation Form R and its steady state in what-if, with time to equilibrium | phase 1 | medium | the exit rate needs a series: a provider binding (`bind.sql`) or a derived-but-exogenous series the engine does not have today (§9 Q2) |
+| 1 | Accumulation Form F: parser, load-time verification, residual fit, window-over-window decomposition with momentum, accrual curve | nothing | medium | authoring friction (units, period-end stocks) on real trees. **Built 2026-11-30**, except the accrual curve (§3.3) |
+| 2 | Accumulation Form R and its steady state in what-if, with time to equilibrium | phase 1 | medium | ~~the exit rate needs a series~~ settled (§9 Q2): the engine derives it, from declared outflows or implied from the stock. **Built 2026-11-30 with phase 1.** |
 | 3 | `interpretation`, `diagnostic_of`, and the context fields that need no fit: path, sign change, still moving (window-over-window) | phase 1 for groups; none for the rest | small | rendering honesty (§5.5) |
 | 4 | Accumulation in innovation mode | innovation RCA build order steps 2 to 3 | small once innovation mode exists | none new |
 | 5 | Onset posteriors from one-step errors; precedence on declared edges; onset-before-window flag; suggested windows | innovation RCA; shares machinery with 3.10 | medium | detection delay mistaken for precedence; the S15 search problem if suggestions are not recorded |
@@ -879,15 +897,94 @@ innovation mode lands.
 
 ## 9. Open questions for Devon
 
-1. **Form F, Form R, or both?** Form R gives the specific root; Form F is
-   simpler and gives a group. I would ship F first and R second, and author
-   Meridian with R.
-2. **Where does the exit rate's series come from?** Options: a provider
-   binding the author writes (`bind.sql` for `closed / lag(open)`), or a new
-   idea, a series the engine derives from other fetched series but treats as
-   exogenous in the graph. The second is convenient and blurs the line
-   between a measurement definition and a causal edge. My lean is the
-   binding, with `doctor` checking that it reconciles.
+### Decisions, 2026-11-30
+
+Devon answered questions 1 and 2, and scoped the build to phases 1 and 2.
+
+**Q1, Form F, Form R, or both: both.** Form F as
+`accumulates: {inflows: [...], outflows: [...]}`, Form R as
+`accumulates: {inflows: [...], exit_rate: <name>}`. Built together, since the
+parser, verification and decomposition are one piece of work with a different
+replay per form. The when-to-use guidance is in `docs/model.md` ("Which form to
+use"): Form F when the outflows are measured and the separate flows are the
+answers (new against churned subscriptions); Form R when the mechanism is a
+duration or a hazard (deals sitting longer, inventory turning slower) and one
+specific root is wanted; neither when the stock is not a period-end level.
+
+**Q2, where the exit rate's series comes from: the engine derives it, and
+authors write no SQL for it.** This reverses my lean toward a provider binding.
+How it is derived:
+
+- **From declared outflows, when the author gives them**: `accumulates:
+  {inflows, exit_rate, outflows}` derives `h[t] = Σ outflows[t] / S[t−1]`.
+  The identity then keeps a residual, `S[t] − S[t−1](1 − h[t]) − Σ inflows[t]`
+  (which equals Form F's), so it stays checkable at load and its departure is
+  a measured `unexplained` in RCA.
+- **Otherwise implied from the stock and its inflows**:
+  `h[t] = (S[t−1] + Σ inflows[t] − S[t]) / S[t−1]`. This closes the identity
+  by construction, so **the stock has no residual of its own**: its
+  `unexplained` is zero and labelled `definitional`, and what would have been
+  the residual, a write-off, a migration, a reclassification, a data fault,
+  lands in `h` instead. A write-off of 200 deals reads as a one-week spike in
+  deals leaving; Meridian's `stage_events_sync_gap` would read as deals
+  leaving. The load check names every period where the implied `h` leaves
+  `[0, 1]` (the stock grew by more than its inflows, or more left than was
+  open), which catches large faults and not small ones. The guidance is to
+  declare `outflows` whenever they are measured, and Meridian has them
+  (`closed_deals`).
+
+The derived exit rate is a **node in the DAG**, named as the author gives it in
+`exit_rate:`; a name that collides with a declared metric is refused, as is two
+stocks sharing one. It is `kind: rate` with the stock as its denominator **read
+one period back** (`GrainedData.denominator_lag_of`), so its window value is
+`Σ out / Σ S[t−1]`, and it is undefined (never filled) where `S[t−1] = 0` and
+at the first loaded period; S21 fits through such a period. In the graph it is
+exogenous: a parent of the stock with no parents of its own. Outflows, in Form
+R, are what `h` is computed from, not parents of the stock, because `h · S[t−1]`
+already is the outflow.
+
+**Can the exit rate take parents? Not yet, refused by name.** A regression of
+the exit rate on a driver (staffing, a policy) is coherent: `h` is a series like
+any other, and a probabilistic node with a derived target would fit it. It is
+refused for the first version for two reasons. The derived node's declaration
+would need a place to live (`exit_rate: {name, parents, priors}`), and the
+claim Form R makes, that the exit rate is exogenous to the stock, is the claim
+that makes it a root; with parents, the root moves up and the ranking change
+below would need to follow it. A tree that needs it today measures its own exit
+rate, regresses it on its drivers, and models the stock as a regression on it.
+
+**Scope decisions.** Rebuilding the fake_companies Meridian tree with Form R
+comes after this, as a separate step; S26 was tested on its own seeded worlds
+(Appendix A.1's toy, in `tests/synthetic.py`). Group scoring and cause groups
+(phase 6), onset (phase 5), distributed lags, `interpretation` and
+`diagnostic_of` are out of scope.
+
+**Found during the build: an ancestor could never outrank its child.** The
+fake_companies phase-0 runs showed `ranked_causes` scoring a node by everything
+its parents explain, so an implied-cycle-time parent of `open_deals` with the
+largest contribution and an interval clear of zero ranked below `open_deals`
+every time. Under Form R that would put the stock above the exit rate that
+moved it, which defeats §4.4. An accumulating stock is therefore scored on what
+its paths leave to it, `score × (1 − Σ path hop weights)`: its momentum and
+residual. On the seeded stall, with a child target, the exit rate ranks 0.95
+and `open_deals` 0.03. The general double count (every intermediate node) is
+not fixed and belongs with S12 and phase 6.
+
+**Also found: Meridian's identity closes exactly** (phase 0's second
+measurement, done in fake_companies, 2026-11-30): `open_deals[t] −
+open_deals[t−1] = leads[t] − closed_deals[t]` at day and week grain in every
+null and rate-anomaly world, breaking only under the two data-quality
+anomalies (`deals_closed_at_nulls`, up to +61 a week for about ten weeks;
+`stage_events_sync_gap`, +163 to +194 in one week). The realized exit rate is
+about 0.6 a week in null worlds and about 0.34 under the stall. So Form R with
+`outflows: [closed_deals]` is the Meridian shape, and its residual is a
+data-quality signal, as §3.2 hoped.
+
+### Open
+
+1. ~~**Form F, Form R, or both?**~~ Both; decided above.
+2. ~~**Where does the exit rate's series come from?**~~ The engine derives
+   it; decided above.
 3. **What should the evaluation count as truth for `legal_backlog`?** The
    smoke run's manifest names `sales_cycle_days`; the cycle branch re-roots
    at `pipeline_age_days`. Under this design the planted mechanism maps to
@@ -915,11 +1012,11 @@ For Devon's decision; not applied. IDs are suggestions.
 
 | Row | Proposal |
 |---|---|
-| New S row (S26) | **Accumulation identities**: `accumulates:` on a stock, Form F then Form R, verified at load, residual fitted, window-over-window decomposition into momentum and per-path Shapley, accrual curve. Four of four canonical trees work around its absence (§3.2). |
+| New S row (S26) | **Accumulation identities**: `accumulates:` on a stock, Form F then Form R, verified at load, residual fitted, window-over-window decomposition into momentum and per-path Shapley, accrual curve. Four of four canonical trees work around its absence (§3.2). **Accepted and built 2026-11-30** (both forms together, the accrual curve deferred; roadmap S26). |
 | New S row (S27) | **Onset posteriors** from one-step-ahead prediction errors; precedence checked on declared edges only; onset-before-window flag. Shares machinery with 3.10 step 2. |
 | New S row (S28) | **Cause groups**: structural and coincident, Owen-value totals with soft within-group split, ordering with stated basis. Extends S4 from parents to innovations; partially addresses white paper §3.2 #13 by naming when the declared graph is missing a common cause. |
 | New 3.x row | **Time context for the narrator**: `interpretation`, `diagnostic_of`, path and sign change, still moving, discriminating checks, conditional `how_to_read` clauses, and the UI glyphs rule 5 requires. |
-| 2.6 (white paper) / what-if | Steady state of an accumulating stock (Little's law) and time to equilibrium on the payload; refuse a pure accumulation. |
+| 2.6 (white paper) / what-if | Steady state of an accumulating stock (Little's law) and time to equilibrium on the payload; refuse a pure accumulation. **Built with S26** (every Form F stock is refused, not only a pure accumulation: with no exit rate, none has a steady state). |
 | Lag scan (rca_lag_assessment §3) | Give it a row ahead of any distributed-lag work, which follows only if `flag_distributed` fires on a real tree. Geometric kernel only; for unmeasured stocks. |
 | Localization benchmark (innovation RCA §8) | Add group top-1 and the §7 table's acceptance criteria. |
 
