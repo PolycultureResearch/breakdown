@@ -569,6 +569,12 @@ class GrainedData:
     # answered" — and every consumer of a fallback aggregate has to be able to
     # tell them apart. A name here is a finding, not a configuration gap.
     no_denominator_of: Dict[str, str] = field(default_factory=dict)
+    # `kind: rate` metric -> how many periods back its denominator is read
+    # (roadmap S26). Only the exit rate the engine derives for a Form R stock
+    # has one: it is a share of the stock *open at the start* of the period,
+    # so it is weighted by `S[t-1]` and its window value is
+    # `Σ outflow / Σ S[t-1]`. Absent means 0, the same period.
+    denominator_lag_of: Dict[str, int] = field(default_factory=dict)
     # Per grain, which metrics fall short of the grain's reach at either edge
     # and by how much (GitHub #112): `{grain: {"trailing": {"reach": ISO,
     # "short": {metric: {"ends": ISO, "periods": n}}}, "leading": {"reach":
@@ -604,9 +610,15 @@ class GrainedData:
             return None
         at = grain or self.grain_of[metric]
         frame = self.series(den, at)
-        return pd.Series(
-            frame[den].to_numpy(dtype=float), index=pd.DatetimeIndex(frame["date"]), name=den
-        )
+        values = frame[den].to_numpy(dtype=float)
+        lag = self.denominator_lag_of.get(metric, 0)
+        if lag:
+            # The series is a gap-free run (`_check_contiguous`), so a shift
+            # by rows is a shift by periods. The first `lag` periods have no
+            # weight to read: NaN, never zero (rule 1), and the rate there is
+            # undefined for the same reason.
+            values = np.r_[np.full(min(lag, len(values)), np.nan), values[:-lag]]
+        return pd.Series(values, index=pd.DatetimeIndex(frame["date"]), name=den)
 
     def data_through(self, metric: str) -> Optional[pd.Timestamp]:
         """Inclusive last covered date for `metric`: the END of its last
@@ -868,6 +880,7 @@ def build_grained(
     kind_of: Dict[str, str],
     denominator_of: Optional[Dict[str, str]] = None,
     no_denominator_of: Optional[Dict[str, str]] = None,
+    denominator_lag_of: Optional[Dict[str, int]] = None,
 ) -> GrainedData:
     """Assemble per-grain frames from per-metric `["date", name]` frames,
     **outer**-joining within each grain over the union of the metrics' ranges.
@@ -938,6 +951,7 @@ def build_grained(
         short_series=short_series,
         denominator_of=dict(denominator_of or {}),
         no_denominator_of=dict(no_denominator_of or {}),
+        denominator_lag_of=dict(denominator_lag_of or {}),
     )
 
 

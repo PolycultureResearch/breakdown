@@ -31,7 +31,7 @@ from breakdown.data_fetch import (
     sparse_kw,
 )
 from breakdown.formula import eval_formula
-from breakdown.grains import GrainedData, build_grained, resample_up, stock_period_refusal
+from breakdown.grains import GrainedData, build_grained, is_finer, resample_up, stock_period_refusal
 from breakdown.snapshots import SnapshotFetcher, SnapshotStore, resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
@@ -123,6 +123,39 @@ class StockFoldCheck:
 
     refusals: List[str] = field(default_factory=list)
     unverified: List[str] = field(default_factory=list)
+    # Roadmap S26: accumulating stocks whose fold C66 accepts as a stock's
+    # period value but which is not the period-end level the identity needs
+    # (a `count_distinct` counts every entity active at any point in the
+    # period). Accepted, and said, never treated as closing.
+    accumulation_mismatches: List[str] = field(default_factory=list)
+
+
+def _accumulation_mismatch(m, agg: str, source_grain: str, provider: str) -> Optional[str]:
+    """The sentence for an accumulating stock whose provider folds it by a
+    `count_distinct` (roadmap S26, the C66 interaction), or None.
+
+    C66 accepts that fold for a stock: each entity counts once, so it never
+    scales with the number of snapshots. But it is "entities active at any
+    point in the period", not the level at its end, and the identity
+    `S[t] = S[t-1] + in − out` is about the level at the end. An entity that
+    arrived and left inside one period is in the stock and in both flows.
+    """
+    if m.accumulates is None or agg != "count_distinct" or not is_finer(source_grain, m.grain):
+        return None
+    where = (
+        "the stock's own residual (`unexplained`)"
+        if m.accumulates.exit_rate_source != "implied"
+        else f"the derived exit rate '{m.accumulates.exit_rate}', which is implied from the stock"
+    )
+    return (
+        f"Metric '{m.name}' accumulates, and the {provider} provider counts it per "
+        f"{m.grain} with `count_distinct` over {source_grain}-level rows: the entities "
+        f"active at any point in the {m.grain}, not the level at its end. The identity "
+        f"is about the level at the end, so it will not close exactly; the turnover "
+        f"inside each {m.grain} lands in {where}. Bind the period-end snapshot "
+        f"(`bind.sql` reducing to one row per {m.grain}, `time_grain: {m.grain}`) to "
+        "make it close."
+    )
 
 
 def _coarse_stocks(config) -> List[Any]:
@@ -199,6 +232,10 @@ def stock_period_problems(config) -> StockFoldCheck:
             )
             if refusal:
                 out.refusals.append(refusal)
+                continue
+            mismatch = _accumulation_mismatch(m, bind.agg, bind.time_grain or "day", provider)
+            if mismatch:
+                out.accumulation_mismatches.append(mismatch)
         return out
     if how == "manifest":
         from breakdown.dbt_bridge import load_manifest, manifest_path, period_fold
@@ -231,6 +268,10 @@ def stock_period_problems(config) -> StockFoldCheck:
             )
             if refusal:
                 out.refusals.append(refusal)
+                continue
+            mismatch = _accumulation_mismatch(m, fold.agg, fold.source_grain, provider)
+            if mismatch:
+                out.accumulation_mismatches.append(mismatch)
         return out
     out.unverified += [
         _unverified(m, provider, "its metric definitions are not on disk") for m in stocks
@@ -256,7 +297,7 @@ def refuse_stock_period_folds(config) -> StockFoldCheck:
     found = stock_period_problems(config)
     if found.refusals:
         raise StockFoldedOverPeriod(" ".join(found.refusals))
-    for line in found.unverified:
+    for line in found.unverified + found.accumulation_mismatches:
         logger.warning("%s", line)
     return found
 
@@ -451,21 +492,102 @@ def fetch_all_metrics(parser, fetcher, provider_type, start_date, end_date) -> G
     # reporting on zeros nobody observed.
     refuse_empty_window(source_rows, start_date, end_date)
 
-    # Derived nodes second, in topological order so a derived node whose parent
-    # is itself derived still finds its inputs.
-    for name in parser.get_topological_order():
-        if parser.dag.nodes[name]["definition"].derived:
-            series[name] = derive_series(parser.dag, name, series, grain_of, kind_of)
+    # Derived nodes second, in dependency order so a derived node whose input
+    # is itself derived still finds it. That is topological order for a
+    # formula node; a derived exit rate (roadmap S26) also needs its stock's
+    # outflows, which are not its parents, so the parser sorts the data
+    # dependencies rather than the DAG (`Parser._derivation_order`).
+    for name in parser.derivation_order:
+        series[name] = derive_series(parser.dag, name, series, grain_of, kind_of)
 
     # Declaration order, which is the frame's column order and therefore what
     # every caller reading `frame.columns` has always seen.
     per_metric = {m.name: series[m.name] for m in parser.config.metrics}
-    data = build_grained(per_metric, grain_of, kind_of, denominator_of, no_denominator_of)
+    denominator_lag_of = {
+        m.name: EXIT_RATE_DENOMINATOR_LAG for m in parser.config.metrics if m.exit_rate_of
+    }
+    data = build_grained(
+        per_metric, grain_of, kind_of, denominator_of, no_denominator_of, denominator_lag_of
+    )
     data.sparse_fills = sparse_fills
     report_undefined_periods(parser, data)
     check_identities(parser, data)
+    check_accumulations(parser, data)
     check_declared_shares(parser, data)
     return data
+
+
+def _at_grain(name: str, per_metric, grain_of, kind_of, grain: str) -> pd.Series:
+    """One metric's series as a period-indexed `pd.Series` at `grain`,
+    resampled up by its kind exactly as a fit would see it."""
+    s = pd.Series(
+        per_metric[name][name].to_numpy(dtype=float),
+        index=pd.DatetimeIndex(per_metric[name]["date"]),
+        name=name,
+    )
+    if grain_of[name] != grain:
+        s = resample_up(s, grain_of[name], grain, kind_of[name], label=f"'{name}'")
+    return s
+
+
+#: How many periods back a derived exit rate reads its stock (roadmap S26): it
+#: is the share of the level *open at the start* of the period that left
+#: during it. Carried on `GrainedData.denominator_lag_of` so the rate's window
+#: value is `Σ outflow / Σ S[t-1]` everywhere a window is read.
+EXIT_RATE_DENOMINATOR_LAG = 1
+
+
+def derive_exit_rate(dag, name: str, per_metric, grain_of, kind_of) -> pd.DataFrame:
+    """The exit rate the engine derives for a Form R stock (roadmap S26).
+
+    `h[t]` is the share of the stock open at the start of period `t` that
+    left during it, at the stock's grain, from one of two sources:
+
+    - **declared outflows**: `h[t] = Σ outflows[t] / S[t-1]`. The stock's
+      identity then still has a residual, `S[t] − S[t-1](1 − h[t]) − Σ
+      inflows[t]`, which `check_accumulations` measures at load and RCA
+      reports as `unexplained`.
+    - **implied**: `h[t] = (S[t-1] + Σ inflows[t] − S[t]) / S[t-1]`, the
+      exit rate that closes the identity exactly. The stock then has no
+      residual of its own, by construction, and anything that moved it
+      outside the declared inflows (a write-off, a migration, a
+      reclassification, a data fault) is inside `h`. That is a real cost and
+      the docs say so: an implied exit rate is only as clean as the stock
+      and the inflows it is computed from.
+
+    `h` is undefined (`NaN`) where `S[t-1]` is zero or missing, and at the
+    first loaded period, which has no `S[t-1]` at all. Never filled: roadmap
+    S21 fits through an undefined period, and a window aggregate drops it.
+    Only periods every input covers, as `derive_series` does for a formula.
+    """
+    defn = dag.nodes[name]["definition"]
+    stock_name = defn.exit_rate_of
+    acc = dag.nodes[stock_name]["definition"].accumulates
+    grain = grain_of[name]
+    stock = _at_grain(stock_name, per_metric, grain_of, kind_of, grain)
+    frame = stock.to_frame()
+    # The stock's own series is a gap-free run of periods (`build_grained`
+    # refuses a hole), so a shift by one row is a shift by one period.
+    frame["__opening"] = stock.shift(1)
+    flows = list(acc.outflows or acc.inflows)
+    for f in flows:
+        frame = frame.join(_at_grain(f, per_metric, grain_of, kind_of, grain), how="inner")
+    if frame.empty:
+        raise RuntimeError(
+            f"Exit rate '{name}' has no periods that its stock '{stock_name}' and "
+            f"its {'outflows' if acc.outflows else 'inflows'} {flows} all cover at "
+            f"grain '{grain}', so its series cannot be derived. Check each one's "
+            "date coverage."
+        )
+    opening = frame["__opening"].to_numpy(dtype=float)
+    total = frame[flows].to_numpy(dtype=float).sum(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if acc.outflows:
+            values = total / opening
+        else:
+            values = (opening + total - frame[stock_name].to_numpy(dtype=float)) / opening
+    values = np.where(np.isfinite(values), values, np.nan)
+    return pd.DataFrame({"date": frame.index, name: values})
 
 
 def derive_series(dag, name: str, per_metric, grain_of, kind_of) -> pd.DataFrame:
@@ -479,6 +601,8 @@ def derive_series(dag, name: str, per_metric, grain_of, kind_of) -> pd.DataFrame
     denominator) the result is `NaN`, which is the honest value and travels
     through the rest of the pipeline as an undefined period.
     """
+    if dag.nodes[name]["definition"].exit_rate_of is not None:
+        return derive_exit_rate(dag, name, per_metric, grain_of, kind_of)
     parents = list(dag.predecessors(name))
     grain = grain_of[name]
     frames = None
@@ -552,6 +676,11 @@ def report_undefined_periods(parser, data: GrainedData) -> None:
             continue
         den = weights.reindex(undefined)
         genuinely = pd.DatetimeIndex(den.index[den.fillna(1.0) == 0.0])
+        if data.denominator_lag_of.get(name):
+            # Roadmap S26: a rate of the level open at the period's start has
+            # no rate where there is no earlier period to open from (the first
+            # loaded one). That is undefined, not missing.
+            genuinely = genuinely.union(pd.DatetimeIndex(den.index[den.isna()]))
         missing = undefined.difference(genuinely)
         logger.info(
             "Metric '%s': %d of %d %s period(s) are genuinely undefined — its "
@@ -636,6 +765,142 @@ def check_identities(parser, data: GrainedData) -> None:
             defn.formula,
             100 * drift,
             ", ".join(f"{dates[i].date()} (Δ{residual[i]:.4g})" for i in worst),
+        )
+
+
+#: How many of the worst periods a load-time accumulation check names.
+_WORST_SHOWN = 3
+
+
+def _flow_total(data: GrainedData, flows, grain: str) -> Optional[pd.Series]:
+    """The per-period sum of `flows` at `grain`, over the periods all cover."""
+    total = None
+    for f in flows:
+        s = data.series(f, grain)
+        ser = pd.Series(s[f].to_numpy(dtype=float), index=pd.DatetimeIndex(s["date"]))
+        total = ser if total is None else total.add(ser).dropna()
+    return total
+
+
+def accumulation_identity_check(parser, data: GrainedData, name: str) -> Optional[Dict[str, Any]]:
+    """How well one accumulating stock's identity holds over the loaded
+    window (roadmap S26), or None when there is nothing to measure.
+
+    Two different questions, by form:
+
+    - **Form F, and Form R with declared outflows.** The identity has a
+      residual, `r[t] = S[t] − S[t-1] − Σ in[t] + Σ out[t]` (the same thing in
+      both: `h · S[t-1]` *is* the declared outflow). Reported as `drift`, the
+      mean `|r|` over the mean gross flow `Σ|in| + Σ|out|`: a residual
+      measured against the stock's level would hide a units mistake on a
+      stock a hundred times its weekly flows.
+    - **Form R, implied.** There is no residual: the exit rate is whatever
+      closes the identity. What can be checked is whether it is an exit rate
+      at all. A period where the implied `h` is negative means the stock grew
+      by more than its declared inflows put in; one above 1, that more left
+      than was there. Both are faults the exit rate has absorbed, and they
+      are counted.
+    """
+    defn = parser.dag.nodes[name]["definition"]
+    acc = defn.accumulates
+    grain = data.grain_of[name]
+    s = data.series(name, grain)
+    stock = pd.Series(s[name].to_numpy(dtype=float), index=pd.DatetimeIndex(s["date"]))
+    out: Dict[str, Any] = {"form": acc.form, "exit_rate_source": acc.exit_rate_source}
+    if acc.exit_rate_source == "implied":
+        h = data.series(acc.exit_rate, grain)
+        rate = pd.Series(h[acc.exit_rate].to_numpy(dtype=float), index=pd.DatetimeIndex(h["date"]))
+        rate = rate.dropna()
+        bad = rate[(rate < 0.0) | (rate > 1.0)]
+        if not len(rate):
+            return None
+        order = (bad - bad.clip(0.0, 1.0)).abs().sort_values(ascending=False).index
+        out.update(
+            periods=int(len(rate)),
+            outside_unit=int(len(bad)),
+            worst=[(str(d.date()), float(bad[d])) for d in order[:_WORST_SHOWN]],
+        )
+        return out
+    inflow = _flow_total(data, acc.inflows, grain) if acc.inflows else None
+    outflow = _flow_total(data, acc.outflows, grain) if acc.outflows else None
+    frame = pd.DataFrame({"stock": stock, "opening": stock.shift(1)})
+    frame["in"] = inflow if inflow is not None else 0.0
+    frame["out"] = outflow if outflow is not None else 0.0
+    frame = frame.dropna()
+    if frame.empty:
+        return None
+    residual = frame["stock"] - frame["opening"] - frame["in"] + frame["out"]
+    gross = float((frame["in"].abs() + frame["out"].abs()).mean())
+    drift = float(residual.abs().mean()) / gross if gross else float(residual.abs().mean())
+    worst = residual.abs().sort_values(ascending=False).index[:_WORST_SHOWN]
+    out.update(
+        periods=int(len(frame)),
+        drift=drift,
+        worst=[(str(d.date()), float(residual[d])) for d in worst],
+    )
+    return out
+
+
+def check_accumulations(parser, data: GrainedData) -> None:
+    """Check every accumulating stock against its own identity, at **load**
+    (roadmap S26, rule 1).
+
+    The same posture as `check_identities` for a fetched formula: once, over
+    the whole loaded window, with the worst periods named, as a warning and
+    not a refusal. The data may be right and the tree's flows incomplete, or
+    the reverse, and only the author can tell; a refusal would stop the tree
+    serving every other node over a question about one. What is never done
+    is to treat an identity that does not close as one that does: RCA
+    reports the miss as the stock's `unexplained` (measured), or, for an
+    implied exit rate, the docs and this warning say where it went.
+
+    A units mistake (cases against units, dollars against thousands) shows
+    here and nowhere else before an analysis, which is why the drift is
+    measured against the flows and not the level.
+    """
+    for name in parser.get_topological_order():
+        defn = parser.dag.nodes[name]["definition"]
+        if defn.accumulates is None:
+            continue
+        try:
+            found = accumulation_identity_check(parser, data, name)
+        except (ValueError, RuntimeError, KeyError) as e:
+            logger.info("accumulation check skipped for '%s': %s", name, e)
+            continue
+        if found is None:
+            continue
+        if found.get("exit_rate_source") == "implied":
+            if not found["outside_unit"]:
+                continue
+            logger.warning(
+                "Metric '%s': its exit rate '%s' is implied from the stock and its "
+                "inflows, and in %d of %d %s period(s) it is not a proportion "
+                "(worst: %s). Below 0 the stock grew by more than its declared "
+                "inflows put in; above 1, more left than was open. Either is "
+                "something outside the declared flows (a migration, a write-off, a "
+                "missing inflow, a data fault), and an implied exit rate absorbs it "
+                "rather than reporting it. Declare the missing inflow, or declare "
+                "`outflows` so the identity keeps a residual of its own.",
+                name,
+                defn.accumulates.exit_rate,
+                found["outside_unit"],
+                found["periods"],
+                data.grain_of[name],
+                ", ".join(f"{d} (h={v:.3g})" for d, v in found["worst"]),
+            )
+            continue
+        if found["drift"] <= IDENTITY_DRIFT:
+            continue
+        logger.warning(
+            "Metric '%s': the stock departs from its accumulation identity by %.1f%% "
+            "of its gross flow per period on average over the loaded window (worst "
+            "periods: %s). Either the declared flows miss something that moves the "
+            "stock (a flow, a write-off, a migration), the terms are in different "
+            "units, or the stock is not a period-end level. Every RCA on this node "
+            "will report the difference as `unexplained`.",
+            name,
+            100 * found["drift"],
+            ", ".join(f"{d} (residual {v:+.4g})" for d, v in found["worst"]),
         )
 
 
