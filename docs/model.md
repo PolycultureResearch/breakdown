@@ -227,17 +227,20 @@ Consequences to keep in mind when reading results:
   `status_reason` naming the cause. Read them as gaps in the analysis, never as
   "nothing happened here". `"fit_failed"` means the node's model could not be
   fitted: the node's own series has no variance across the fit window, or
-  *every* one of its parents is constant there, or a period inside the window
-  is undefined. (A single constant parent — an unlaunched feature, a stock
-  held flat, a seasonal business's off-season — no longer fails the node; it
-  is [dropped from the fit](#a-parent-that-does-not-move) and named on the
-  node's `dropped_parents`.)
+  *every* one of its parents is constant there, or more than half the window
+  is [undefined](#fitting-through-undefined-periods). (A single constant
+  parent — an unlaunched feature, a stock held flat, a seasonal business's
+  off-season — no longer fails the node; it is
+  [dropped from the fit](#a-parent-that-does-not-move) and named on the
+  node's `dropped_parents`. A few undefined periods no longer fail it either:
+  the fit runs through them.)
   `"attribution_failed"` means a formula node whose exact decomposition is not
   a finite number, in practice a zero denominator on some period in the window.
   An `attribution_failed` node still reports its own `baseline`, `actual` and
   `gap`, because those come from the data rather than the model; what is
   missing is the *split*, not the movement.
-  Neither takes the rest of the tree down. Fits need ≥ 10 whole periods, so monthly
+  Neither takes the rest of the tree down. Fits need ≥ 10 whole *observed*
+  periods (a period with no value does not count toward the floor), so monthly
   nodes want roughly a year of history. **Treat that as a hard floor, not a
   recommendation.** A monthly node fit on ~12 periods is where every weakness in
   this document lands at once: the model carries one latent trend state per
@@ -287,11 +290,90 @@ The policy at each consumer, stated once:
 | **Which of those two a number is** | Said in the payload, not left to be inferred. Every rate node carries `window_aggregate`: `components` (the real `Σnumerator / Σdenominator`), or one of `period_mean_none_exists` / `period_mean_undeclared` / `period_mean_weights_unavailable`. The arithmetic is the same in all three; they are three different facts about the world. A metric that *has* no denominator ([`no_denominator:`](yaml-reference.md#grains)) is reporting the only number that exists for it, and must not read as a tree somebody forgot to finish; `window_aggregate_reason` carries the author's own words for why. The UI prints the distinction as a label rather than a tooltip ("period means — no component aggregate exists"), because the exported report has no hover. This holds on every surface that reads the number: RCA and `/shapley` responses, and a fitted what-if's rate baselines (`POST /simulate`), which are the same window arithmetic. |
 | **The what-if baseline** | Computed by the same rule (`Σnumerator / Σdenominator` over the baseline window), labelled the same way, and **refused loudly** when every period of the baseline window is undefined, because unlike RCA there is no per-node degrade worth having: a scenario's deltas propagate, so a baseline that does not exist poisons everything downstream of it. The same reasoning refuses any scenario whose arithmetic produces a non-finite number (422 naming the nodes) rather than encoding it. |
 | **A window with no defined period at all** | The node has no value: `status: "undefined_over_window"`, with `baseline`/`actual`/`gap` all null rather than a fabricated number. |
-| **The fit** | **Refused.** A period with no value cannot be trained on, and every imputation of it (zero, forward-fill, interpolation) is a fabricated observation the posterior would not know to widen for. Dropping the row is worse. Model time, lags and the seasonal design are positional, so deleting a period silently re-dates every later one. The node reports `fit_failed` with the periods named, and only that node's attribution is lost. |
+| **The fit** | **Fitted through, as a missing observation** (roadmap S21; before it, refused). Nothing is imputed and the row is not dropped: the model's level keeps a state at that period and its likelihood skips it. A node's fit also skips a period where a *parent* it regresses on is undefined. Refused only past half the window, or below the floor of observed periods. See [Fitting through undefined periods](#fitting-through-undefined-periods). |
 | **A formula node reading the rate** | Refused over any window containing an undefined period, with `attribution_failed` and the dates: a factor with no value has no decomposition. |
+| **A fitted node reading the rate as a parent, in its attribution windows** | Refused the same way (`attribution_failed`, roadmap C29): the contribution is `β × Δparent` over the windows' periods, and a period with no parent value has no product. The *fit* runs through such periods (row above); the reference and analysis windows must not contain one. |
 | **`_check_contiguous`** | Unaffected. Contiguity is a property of the *dates*, and an undefined period keeps its row, which is precisely why the value is carried in place rather than dropped. |
 | **The block bootstrap** | Nothing new. Replicates that come out non-finite are dropped and the interval is withheld or computed from the survivors, under the existing `ci_status: "nonfinite_bootstrap_replicates"`. Where the rate's own aggregate is decomposed (`aggregation: "components"`), the resampling runs over the window's *defined* periods, so replicates and the exact value agree about which periods exist. |
 | **`snap_window` / coverage validation** | Unaffected. Both ask whether the window's periods lie inside the node's data; an undefined period is inside it. |
+
+### Fitting through undefined periods
+
+A rate with a zero denominator in some periods, such as a B2B tree's average
+sales cycle in a week where no deal closed, has no value there. Until roadmap
+S21 that cost the node its whole posterior: the fit refused. A missing
+observation is the case a state-space model is built for, so the fit now runs
+through it.
+
+**What the model does.** The local level (and a
+[local linear trend](yaml-reference.md#metrics)'s slope) keeps a state at every
+period. At an undefined period the likelihood is not evaluated. Under NUTS
+the Kalman filter predicts and does not update there, so the level carries
+forward and its variance grows by one step's worth per dark period. Under
+ADVI and under a declared non-Gaussian `likelihood` the explicit latent's
+likelihood is restricted to the observed periods. Those are the same model,
+and the test suite checks that the two agree within Monte-Carlo error.
+Trend, seasonality, lags and regressors stay on the full calendar. No period
+is imputed, and no row is dropped, so nothing is re-dated. The level drawn at
+an undefined period is the posterior given the periods on either side of it.
+It is wider than at an observed period, and wider the longer the dark run.
+
+**Which periods are unobserved.**
+
+- **The node's own undefined periods.** This is the case the change is for.
+- **Periods where a parent it regresses on is undefined**, read at the
+  parent's lag. The regression `y[t] = … + β·x[t]` has no value where `x[t]`
+  has none, so that period carries no observation of the model, and the
+  child's own value there is set aside. The other options were worse.
+  Refusing would cost the child its posterior for a gap in someone else's
+  series, and filling `x[t]` would invent a regressor value. Setting the
+  period aside discards information and invents none.
+- **For a formula node**, periods where the residual
+  `observed − formula(parents)` is not finite, such as a zero inside the
+  formula's own division. These are named `<formula>`.
+
+An *infinite* value is not undefined. It is a value the source computed
+wrongly, usually a division without `NULLIF`, and the fit refuses it by name.
+
+**What is still refused.** A fit with fewer than 10 *observed* periods,
+because the floor counts observations, not calendar periods. And a fit with
+more than **half** its periods unobserved. That cap is not a statistical
+bound. On a planted world (120 periods, 12 seeds per share, with undefined
+periods placed at random and, separately, concentrated where the level was
+low), the coefficient's 95% interval covered the planted value in 10–11 of 12
+fits at every share up to 60%, which matches the fully observed baseline of
+10 of 12, and it grew wider rather than biased. The cap is where the question
+changes. Past half, most of the level is interpolated rather than observed,
+and the RCA trend delta reads it. A series undefined in most periods at its
+grain is a sparser series than that grain: declare it one grain coarser,
+where it is defined.
+
+**What the payload says.** Every fit carries `diagnostics.n_observed` and
+`n_periods`. Every `fit_window` (the RCA node, `GET /metrics/{name}`, MCP's
+`explain_metric`) carries `n_observed` beside `n_periods`. When any period
+was skipped, the fit also carries an `unobserved` block (the count, the
+share, `by_series` naming whose gap each was, and the first 20 dates) and an
+`unobserved_warnings` sentence. The UI prints "fitted on 84 observed of 110
+weeks" wherever it prints the fit window, and the export does too.
+`fit_quality` does **not** move. A fit through dark periods is a correct fit
+that is honestly less sure where the series is dark, and its intervals
+already say so. Read the observed count, not the window length, as the
+evidence behind the node's coefficients.
+
+**The posterior predictive check** compares observed periods only, because an
+undefined period has no data for the model to reproduce. Its band keeps the
+calendar, with `null` (a gap in the chart) at each unobserved period, listed
+in `band.unobserved`. Its `resid_acf1` statistic pairs neighbouring
+*observed* periods, which can sit either side of a gap. The replicates are
+scored the same way, so the check stays a valid comparison, but read it as
+"lag-1 among observed periods".
+
+**One mismatch to know about.** A rate node's `baseline` and `actual` are
+`Σnum / Σden` over the window's *defined* periods. Its `trend` component is
+the mean of the level over *all* of the window's periods, including the
+interpolated ones. The level is smooth, so the two rarely differ by much, but
+on a window that is mostly dark the trend component describes periods the
+baseline does not.
 
 ## What data the fit sees
 

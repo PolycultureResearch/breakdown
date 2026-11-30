@@ -1215,7 +1215,8 @@ def test_every_window_scaled_field_on_a_fit_is_metered_or_named():
     or a named exception with a reason. A new field lands in none of the three
     and fails here, which is the only moment anyone will ask the question.
     """
-    metered = {"trace", "dates", "ppc_band"}
+    # Roadmap S21's `observed` is one bool per fitted period: metered.
+    metered = {"trace", "dates", "ppc_band", "observed"}
     # Bounded by the tree's shape (a name, a grain, a parent list, a fixed
     # diagnostics block), not by the window a caller loaded.
     bounded_by_the_tree = {

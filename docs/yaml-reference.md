@@ -896,8 +896,9 @@ What an undefined period costs, stated once so you can plan around it:
 | Consumer | Policy for an undefined period |
 |---|---|
 | The window aggregate | Drops out of `Σnumerator / Σdenominator`, so the window rate stays defined. A window where *every* period is undefined has no value, and the node reports `undefined_over_window` instead of a number. |
-| The fit (`POST /analyze`, RCA's on-demand fits) | **Refused.** The node is unfittable over any window containing one, and reports `fit_failed` with the periods named. Nothing is imputed, and the row is not dropped (that would re-date every later period). |
+| The fit (`POST /analyze`, RCA's on-demand fits) | **Fitted through as a missing observation.** Nothing is imputed and the row is not dropped (that would re-date every later period). The model's level carries through the period and its intervals widen there. The same happens to a child's fit at a period where this rate, as its parent, is undefined. The fit says how many periods it observed (`fit_window.n_observed`) and names the rest. It is refused only when more than half its periods are undefined, or when fewer than 10 are observed; at that point declare the metric one grain coarser. See [model.md](model.md#fitting-through-undefined-periods). |
 | A formula node that reads the rate | Refused over that window, with `attribution_failed` and the dates. A factor with no value has no decomposition. |
+| A fitted node that reads the rate as a parent | Its attribution is refused over a reference or analysis window containing an undefined period (`attribution_failed`), for the same reason. Its *fit* runs through them. |
 | The grain frame | The period keeps its row. Contiguity is about dates, not values. |
 
 The most useful thing you can do about it is **declare the rate's

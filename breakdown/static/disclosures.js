@@ -374,7 +374,43 @@ const NODE_WARNING_CHIP = {
   sign_warnings: "⚠ learned sign contradicts declared expectation",
   seasonality_warnings: "⚠ seasonality unidentifiable from fitted history",
   likelihood_warnings: "⚠ zero-inflated fit window — intervals approximate",
+  // Roadmap S21. Not a defect in the fit: the level was carried through the
+  // periods with no value and its intervals widened there on their own. The
+  // chip says the count behind every number below is the observed one.
+  unobserved_warnings: "⚠ fitted through undefined periods",
 };
+
+/* Roadmap S21: "fitted on …" for a fit window, in the one wording every
+   surface prints. A fit through undefined periods says how many of its
+   periods it observed, because a fit on 60 of 100 periods is not a fit on 100
+   and the bare count would claim it was. Plain text; callers escape. */
+function fitWindowText(fw, grain) {
+  if (!fw) return "";
+  const span = `(${fw.start} → ${fw.end})`;
+  const n = fw.n_periods;
+  const obs = typeof fw.n_observed === "number" ? fw.n_observed : n;
+  return obs < n
+    ? `fitted on ${obs} observed of ${n} ${grain}s ${span}; ${n - obs} undefined, fitted through`
+    : `fitted on ${n} ${grain}s ${span}`;
+}
+
+/* Roadmap S21, the Metric tab's diagnostics-row version: a fit through
+   undefined periods shows its observed count beside R̂ and ESS, since those
+   and every interval above rest on that count. Nothing on a fully observed
+   fit — the absence is the claim "every period had a value", and the count
+   is in the payload for anyone who wants it. */
+function observedDiagBit(dx) {
+  if (!dx || typeof dx.n_observed !== "number" || typeof dx.n_periods !== "number") return null;
+  if (dx.n_observed >= dx.n_periods) return null;
+  const u = dx.unobserved || {};
+  const by = Object.entries(u.by_series || {})
+    .map(([s, k]) => (s === "<formula>" ? `the formula on ${k}` : `${s} on ${k}`))
+    .join(", ");
+  return {
+    text: `observed ${dx.n_observed} of ${dx.n_periods} periods`,
+    title: `Undefined: ${by}.${(u.dates || []).length ? ` First: ${u.dates.join(", ")}${u.dates_truncated ? ", …" : ""}.` : ""}`,
+  };
+}
 
 /* The chip for one of those lists, or null when the node carries none. */
 function nodeWarningChip(node, field) {

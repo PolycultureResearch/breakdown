@@ -293,8 +293,11 @@ _PPC_BAND_BYTES_PER_PERIOD = 6 * 32 + 11
 def _fit_series_nbytes(fit: Any) -> int:
     """The per-period arrays hanging off a `FitResult` outside its trace.
 
-    O(1): both lengths are already known — `dates` reports its own, and the
-    band carries `n_periods` — so nothing here walks a series.
+    O(1): every length is already known — `dates` and `observed` report
+    their own, and the band carries `n_periods` — so nothing here walks a
+    series. (The band's S21 `unobserved` index list is at most half its
+    periods, by `MAX_UNOBSERVED_SHARE`, and is left inside the per-period
+    figure's rounding.)
     """
     total = 0
     dates = getattr(fit, "dates", None)
@@ -303,6 +306,9 @@ def _fit_series_nbytes(fit: Any) -> int:
         total += len(dates) * 8 if dates is not None else 0
     except TypeError:  # pragma: no cover - a test double with no length
         pass
+    # Roadmap S21: one bool per fitted period, numpy-backed.
+    observed = getattr(fit, "observed", None)
+    total += int(getattr(observed, "nbytes", 0) or 0)
     band = getattr(fit, "ppc_band", None)
     if isinstance(band, dict):
         try:
