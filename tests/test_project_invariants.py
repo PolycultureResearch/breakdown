@@ -2228,12 +2228,25 @@ def _scenario_at(n: int):
     return simulate_mod.run_scenario(dag, None, {}, scenario)
 
 
+def _accumulation_at(n: int):
+    """Roadmap S26's path enumeration, with a value function that costs
+    nothing, so the probe exercises the cap and not the replay."""
+    import numpy as np
+
+    from breakdown.engine import rca as rca_engine
+
+    return rca_engine._accumulation_shapley(
+        [f"p{i}" for i in range(n)], lambda coalition: np.zeros(1)
+    )
+
+
 #: How to call each enumerating function with `n` players, so its refusal can
 #: be exercised. Keyed like `_enumeration_report`: a new enumerator is absent
 #: from here and fails the test below until someone shows it refusing.
 _ENUMERATOR_PROBES = {
     ("engine/model.py", "compute_shapley"): _shapley_at,
     ("engine/simulate.py", "run_scenario"): _scenario_at,
+    ("engine/rca.py", "_accumulation_shapley"): _accumulation_at,
 }
 
 

@@ -3200,6 +3200,48 @@ ADVI_ITERATIONS = 20_000
 FIT_RANDOM_SEED = 0
 
 
+def _accumulation_residual_frame(defn, target: str, grained, frame: pd.DataFrame, grain: str):
+    """An accumulating stock's fit, restated as a fetched formula node's
+    (roadmap S26): `S[t] = S[t-1] + Σ inflows[t] − Σ outflows[t]`, with the
+    previous level as one more column.
+
+    Both forms with a measurable residual reduce to that identity, since in
+    Form R with declared outflows `h · S[t-1]` *is* the outflow. The fit is of
+    the residual, so a standing definitional mismatch lands in the level and a
+    sudden one (a sync gap, a write-off) in the node's own departure, which is
+    what innovation-mode RCA will read (design §3.2, phase 4). The previous
+    level is read from the stock's whole series before any window cut, so the
+    first fitted period keeps its opening level; the first *loaded* period
+    has none and is a missing observation (roadmap S21).
+
+    A Form R stock whose exit rate is implied has no residual to fit: the
+    exit rate is whatever closes the identity, so the residual is zero in
+    every period by construction. That is refused by name rather than fitted
+    as a flat series.
+    """
+    acc = defn.accumulates
+    if acc.exit_rate_source == "implied":
+        raise ValueError(
+            f"'{target}' accumulates with an exit rate implied from the stock itself "
+            f"('{acc.exit_rate}'), so its identity closes by construction and its "
+            "residual is zero in every period: there is nothing to fit. Its window "
+            "decomposition (RCA) needs no fit. Declare `outflows` to derive the exit "
+            "rate from them and keep a residual to fit."
+        )
+    opening = f"{target}__opening"
+    stock = grained.series(target, grain)
+    stock = pd.DataFrame({"date": stock["date"], opening: stock[target].shift(1)})
+    frame = frame.merge(stock, on="date", how="inner")
+    for f in acc.outflows:
+        if f not in frame.columns:
+            frame = frame.merge(grained.series(f, grain), on="date", how="inner")
+    terms = [opening, *acc.inflows]
+    formula = " + ".join(terms) + "".join(f" - {f}" for f in acc.outflows)
+    parents = [opening, *acc.inflows, *acc.outflows]
+    as_formula = defn.model_copy(update={"formula": formula, "parents": parents})
+    return frame.sort_values("date").reset_index(drop=True), parents, as_formula
+
+
 def fit_metric(
     dag: nx.DiGraph,
     data: pd.DataFrame,
@@ -3340,10 +3382,15 @@ def fit_metric(
     # The fit runs at the node's own grain: the target native, finer
     # flow/stock parents resampled up, aligned on whole periods.
     grain = fit_grain(dag, target)
-    data = ensure_grained(data).fit_frame(target, parents, grain)
-    n_joined = len(data)
-
+    grained = ensure_grained(data)
+    data = grained.fit_frame(target, parents, grain)
     defn: MetricDefinition = dag.nodes[target]["definition"]
+    if defn.accumulates is not None:
+        # Roadmap S26: an accumulating stock fits its identity's residual, the
+        # way a fetched formula node does. Everything below then runs the
+        # formula path unchanged.
+        data, parents, defn = _accumulation_residual_frame(defn, target, grained, data, grain)
+    n_joined = len(data)
 
     if fit_end is not None:
         dates = pd.to_datetime(data["date"])
