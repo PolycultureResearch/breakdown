@@ -669,8 +669,11 @@ with the worst periods named in the log:
 
 - Form F and Form R with outflows: the residual
   `S[t] − S[t-1] − Σ inflows + Σ outflows`, as a share of the gross flow per
-  period. Above 1% it warns. It is measured against the flows, not the level,
-  so a units mistake on a stock a hundred times its weekly flows cannot hide.
+  period. Above 1% on average it warns. It is measured against the flows, not
+  the level, so a units mistake on a stock a hundred times its weekly flows
+  cannot hide. A single period that misses by more than 5% of the mean gross
+  flow also warns, even when the average closes: a one-week sync gap in a
+  two-year window is under the average bar by a factor of three.
 - Form R, implied: how many periods have an exit rate outside `[0, 1]`. Below 0
   the stock grew by more than its declared inflows put in; above 1, more left
   than was open. Either is something outside the declared flows that the exit

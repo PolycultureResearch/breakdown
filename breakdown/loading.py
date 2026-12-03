@@ -771,6 +771,27 @@ def check_identities(parser, data: GrainedData) -> None:
 #: How many of the worst periods a load-time accumulation check names.
 _WORST_SHOWN = 3
 
+#: A single period whose accumulation residual exceeds this share of the
+#: window's mean gross flow is a break, whatever the average says. The
+#: average alone (`IDENTITY_DRIFT`) cannot see one: a week of missing closes
+#: in a two-year weekly window is a quarter of a week's flow in that week and
+#: 0.3% averaged over 104, under the drift bar by a factor of three. Measured
+#: on Meridian (fake_companies, 2026-12-02): clean worlds close to exactly 0;
+#: a one-week stage-event sync gap is one period at 31% of the mean gross
+#: flow; closes lost to null `closed_at` leak over three weeks at 6.2%, 5.9%
+#: and 2.6%. Five percent catches both. A stock whose snapshot and flows are
+#: cut at different times misses by a few percent *every* period, and that
+#: already fails the average, so this bar only speaks where the average is
+#: silent. Measured against the *mean* gross flow, not the period's own, so
+#: a quiet week (a holiday, a partial last period) cannot turn a small
+#: residual into a large share.
+#:
+#: Fetched formula nodes (`check_identities`) do not get the same test on
+#: purpose: their scale is the node's level, and a rate stored to two decimals
+#: (0.03 for 0.0349) misses its own identity by over ten percent of its level
+#: in a single period with nothing wrong.
+IDENTITY_BREAK = 0.05
+
 
 def _flow_total(data: GrainedData, flows, grain: str) -> Optional[pd.Series]:
     """The per-period sum of `flows` at `grain`, over the periods all cover."""
@@ -831,11 +852,14 @@ def accumulation_identity_check(parser, data: GrainedData, name: str) -> Optiona
         return None
     residual = frame["stock"] - frame["opening"] - frame["in"] + frame["out"]
     gross = float((frame["in"].abs() + frame["out"].abs()).mean())
-    drift = float(residual.abs().mean()) / gross if gross else float(residual.abs().mean())
+    share = residual.abs() / gross if gross else residual.abs()
+    drift = float(share.mean())
     worst = residual.abs().sort_values(ascending=False).index[:_WORST_SHOWN]
     out.update(
         periods=int(len(frame)),
         drift=drift,
+        breaks=int((share > IDENTITY_BREAK).sum()),
+        worst_share=float(share.max()),
         worst=[(str(d.date()), float(residual[d])) for d in worst],
     )
     return out
@@ -887,6 +911,23 @@ def check_accumulations(parser, data: GrainedData) -> None:
                 found["periods"],
                 data.grain_of[name],
                 ", ".join(f"{d} (h={v:.3g})" for d, v in found["worst"]),
+            )
+            continue
+        if found["drift"] <= IDENTITY_DRIFT and found["breaks"]:
+            logger.warning(
+                "Metric '%s': the stock breaks from its accumulation identity in %d "
+                "of %d %s period(s), by up to %.0f%% of its mean gross flow in one "
+                "period (worst periods: %s), though it closes on average over the "
+                "loaded window. Something moved the stock without passing through "
+                "the declared flows in those periods (a sync gap, a backfill, a "
+                "one-off migration or write-off). An RCA whose windows include them "
+                "will report the difference as `unexplained`.",
+                name,
+                found["breaks"],
+                found["periods"],
+                data.grain_of[name],
+                100 * found["worst_share"],
+                ", ".join(f"{d} (residual {v:+.4g})" for d, v in found["worst"]),
             )
             continue
         if found["drift"] <= IDENTITY_DRIFT:

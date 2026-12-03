@@ -1306,7 +1306,9 @@ stock one period back (`GrainedData.denominator_lag_of`), no parents, a name
 collision refused. The loader derives it from the declared outflows
 (`Σ out / S[t-1]`) or, without them, implies it from the stock
 (`(S[t-1] + Σ in − S[t]) / S[t-1]`), and checks the identity over the whole
-window: residual over gross flow above 1% warns with the worst periods, an
+window: residual over gross flow above 1% on average, or above 5% in any
+one period (`IDENTITY_BREAK`, added after the average alone missed
+Meridian's one-week sync gap at 0.3%), warns with the worst periods, an
 implied exit rate outside `[0, 1]` warns, and a `count_distinct` stock (which
 C66 accepts) is named as not period-end. RCA replays the identity from the
 level before the reference window: momentum (every path at its reference

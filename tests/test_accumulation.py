@@ -24,7 +24,11 @@ from breakdown.engine.rca import (
 )
 from breakdown.engine.simulate import ScenarioRequest, run_scenario
 from breakdown.engine.windows import node_window_value
-from breakdown.loading import stock_period_problems
+from breakdown.loading import (
+    IDENTITY_DRIFT,
+    accumulation_identity_check,
+    stock_period_problems,
+)
 from breakdown.parser import Parser
 
 FLOWS = """
@@ -458,6 +462,24 @@ def test_an_identity_that_does_not_close_is_named_at_load(caplog):
         load_world(FORM_F, frame)
     said = " ".join(r.getMessage() for r in caplog.records)
     assert "departs from its accumulation identity" in said and "worst periods" in said
+
+
+@pytest.mark.parametrize("text", [FORM_F, FORM_R_OUT], ids=["form_f", "form_r_outflows"])
+def test_a_one_period_break_is_named_though_the_average_closes(text, caplog):
+    # A week of closes that never reached the warehouse: the stock did fall,
+    # the outflow says nothing left. Averaged over the window it is far under
+    # the drift bar, which is how the mean alone missed Meridian's sync gap.
+    frame = world()
+    gross = float((frame["leads"].abs() + frame["closed_deals"].abs()).mean())
+    week = len(frame) // 2
+    frame.loc[week, "closed_deals"] -= 0.3 * gross
+    with caplog.at_level(logging.WARNING, logger="breakdown.loading"):
+        parser, data = load_world(text, frame)
+    found = accumulation_identity_check(parser, data, "open_deals")
+    assert found["drift"] <= IDENTITY_DRIFT and found["breaks"] >= 1
+    said = " ".join(r.getMessage() for r in caplog.records)
+    assert "breaks from its accumulation identity" in said
+    assert str(pd.Timestamp(frame.loc[week, "date"]).date()) in said
 
 
 def test_a_closing_identity_is_not_warned_about(caplog):
