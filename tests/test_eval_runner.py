@@ -24,7 +24,16 @@ from tests.eval_worlds_fixture import (
     e2e_world_set,
 )
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "knowledge" / "benchmarks"))
+BENCHMARKS = Path(__file__).resolve().parents[1] / "knowledge" / "benchmarks"
+if not (BENCHMARKS / "evalrunner").is_dir():
+    # The sdist ships `tests/` but excludes `knowledge/`, and CI's sdist job
+    # requires a repo-only guard to say "not part of the distribution".
+    pytest.skip(
+        "knowledge/benchmarks/evalrunner not present — it is repo-only, not part of "
+        "the distribution; the evaluation runner is a benchmark tool, not breakdown",
+        allow_module_level=True,
+    )
+sys.path.insert(0, str(BENCHMARKS))
 
 from evalrunner.attribution import eligibility, path_edges, score_items  # noqa: E402
 from evalrunner.loader import (  # noqa: E402
