@@ -3,6 +3,21 @@
 import numpy as np
 import pandas as pd
 
+#: The bars the posterior-agreement tests (S25 marginalized level, S8 local
+#: linear trend, S21 undefined periods) hold two samplers of one model to, in
+#: combined Monte-Carlo standard errors. One place, because they are one policy.
+#:
+#: Means at 4. Tail quantiles (5% and 95%) at 5, because their MCSE estimate
+#: at 500 draws is itself noisy and tends to come out small, and each test
+#: makes about thirty such comparisons. Measured 2026-12-07 on S21's test over
+#: six seeds: the largest |z| of any comparison was 1.5–3.2 per seed, and the
+#: one that failed CI (sigma_obs's 5% quantile, 4.2 on Linux at seed 3, 3.2
+#: on macOS) was 0.2–0.9 at every other seed, so a chance tail, not a
+#: disagreement. A real disagreement moves the same quantity at every seed,
+#: and is investigated, never re-seeded.
+AGREE_MEAN_SE = 4.0
+AGREE_TAIL_SE = 5.0
+
 
 def win(ref, an):
     """Window kwargs for run_rca/shapley_attribution, whose window arguments

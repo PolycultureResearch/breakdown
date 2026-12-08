@@ -35,6 +35,7 @@ from breakdown.engine.model import (
 )
 from breakdown.grains import build_grained
 from breakdown.parser import Parser
+from tests.synthetic import AGREE_MEAN_SE, AGREE_TAIL_SE
 
 # --- the filters, against closed forms --------------------------------------
 
@@ -510,7 +511,8 @@ def test_masked_kalman_and_masked_explicit_latent_sample_the_same_posterior(
     likelihood indexed to the observed ones are one model. Every sampled
     parameter, and the recovered level at an observed period, inside the dark
     run and at the unobserved last period, agree within four Monte-Carlo
-    standard errors — means and both tail quantiles. Undefined periods in
+    standard errors on the means and five on both tail quantiles
+    (`tests/synthetic.py` says why). Undefined periods in
     the target *and* in the parent, so both causes are exercised.
 
     A failure means the masked filter, the masked state sampler or the
@@ -555,11 +557,11 @@ def test_masked_kalman_and_masked_explicit_latent_sample_the_same_posterior(
         )
     for name, a, b in pairs:
         se = np.hypot(mcse(a), mcse(b))
-        assert abs(a.mean() - b.mean()) < 4 * se, (name, a.mean(), b.mean(), se)
+        assert abs(a.mean() - b.mean()) < AGREE_MEAN_SE * se, (name, a.mean(), b.mean(), se)
         for q in (0.05, 0.95):
             qa, qb = np.quantile(a, q), np.quantile(b, q)
             q_se = np.hypot(mcse(a, "quantile", q), mcse(b, "quantile", q))
-            assert abs(qa - qb) < 4 * q_se, (name, q, qa, qb, q_se)
+            assert abs(qa - qb) < AGREE_TAIL_SE * q_se, (name, q, qa, qb, q_se)
 
     # The level is least certain inside the dark run — computed, not stated.
     sd = new.trace.posterior["trend"].values.reshape(-1, T).std(axis=0)
