@@ -226,7 +226,8 @@ jobs:
           unexpected = [r for r in reasons if not allowed.search(r)]
           assert not unexpected, f"unexpected skip reason(s): {unexpected}"
           repo_only = [r for r in reasons if "not part of the distribution" in r]
-          assert len(repo_only) == 2, f"expected the knowledge/ and demo/ guards, got {repo_only}"
+          # knowledge/b2b_mrr_tree.yml, knowledge/benchmarks/evalrunner, demo/ snapshots.
+          assert len(repo_only) == 3, f"expected the two knowledge/ and one demo/ guards, got {repo_only}"
           PY
 
   # Keep the install story honest: the wheel must build, expose the console
