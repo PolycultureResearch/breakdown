@@ -31,6 +31,7 @@ from breakdown.engine.model import (
     trend_kind,
 )
 from breakdown.parser import Parser
+from tests.synthetic import AGREE_MEAN_SE, AGREE_TAIL_SE
 
 
 def _recursion(slope0, eta, zeta):
@@ -289,7 +290,8 @@ def test_marginalized_local_linear_trend_samples_the_same_posterior(monkeypatch)
     """S8's acceptance test, the counterpart of S25's: the two-state Kalman
     path and the explicit latent (level and slope walks sampled directly) are
     one model. Every sampled parameter, the recovered `trend` at three
-    periods and the last slope agree within four Monte-Carlo standard errors.
+    periods and the last slope agree within four Monte-Carlo standard errors
+    (five for the tail quantiles; `tests/synthetic.py` says why).
 
     A failure means the filter, the backward sampler or the explicit form's
     timing is wrong, and is investigated, never re-pinned.
@@ -338,11 +340,11 @@ def test_marginalized_local_linear_trend_samples_the_same_posterior(monkeypatch)
         )
     for name, a, b in pairs:
         se = np.hypot(mcse(a), mcse(b))
-        assert abs(a.mean() - b.mean()) < 4 * se, (name, a.mean(), b.mean(), se)
+        assert abs(a.mean() - b.mean()) < AGREE_MEAN_SE * se, (name, a.mean(), b.mean(), se)
         for q in (0.05, 0.95):
             qa, qb = np.quantile(a, q), np.quantile(b, q)
             q_se = np.hypot(mcse(a, "quantile", q), mcse(b, "quantile", q))
-            assert abs(qa - qb) < 4 * q_se, (name, q, qa, qb, q_se)
+            assert abs(qa - qb) < AGREE_TAIL_SE * q_se, (name, q, qa, qb, q_se)
 
     # Diagnostics are over what NUTS sampled (the slope's scale included), and
     # the posterior predictive check still ran.

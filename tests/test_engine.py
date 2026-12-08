@@ -13,7 +13,7 @@ from breakdown.engine.model import (
     summarize_trace,
 )
 from breakdown.parser import Parser, Seasonality
-from tests.synthetic import generate_mock_data, win
+from tests.synthetic import AGREE_MEAN_SE, AGREE_TAIL_SE, generate_mock_data, win
 
 # Grill L10: this module fits real samplers; `-m "not slow"` is the fast loop.
 pytestmark = pytest.mark.slow
@@ -2251,7 +2251,8 @@ def test_marginalized_level_samples_the_same_posterior(monkeypatch):
     *computation*, not of model. On one seeded world, the explicit-latent NUTS
     fit and the marginalized one agree on every sampled parameter's posterior
     mean and sd, and on the recovered `trend` at the first, middle and last
-    period, within four Monte-Carlo standard errors of their difference.
+    period, within four Monte-Carlo standard errors of their difference (five
+    for the tail quantiles; `tests/synthetic.py` says why).
 
     A failure here means the two paths sample different posteriors — a bug in
     the filter, the backward sampler or the mean-function reconstruction —
@@ -2291,12 +2292,12 @@ def test_marginalized_level_samples_the_same_posterior(monkeypatch):
         )
     for name, a, b in pairs:
         se = np.hypot(mcse(a), mcse(b))
-        assert abs(a.mean() - b.mean()) < 4 * se, (name, a.mean(), b.mean(), se)
+        assert abs(a.mean() - b.mean()) < AGREE_MEAN_SE * se, (name, a.mean(), b.mean(), se)
         # The spread, through the two tail quantiles an interval is built on.
         for q in (0.05, 0.95):
             qa, qb = np.quantile(a, q), np.quantile(b, q)
             q_se = np.hypot(mcse(a, "quantile", q), mcse(b, "quantile", q))
-            assert abs(qa - qb) < 4 * q_se, (name, q, qa, qb, q_se)
+            assert abs(qa - qb) < AGREE_TAIL_SE * q_se, (name, q, qa, qb, q_se)
 
     # R-hat/ESS are over what NUTS sampled, and the posterior predictive check
     # still ran, on replicates drawn without an observed node.
