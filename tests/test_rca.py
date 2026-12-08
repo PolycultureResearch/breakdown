@@ -640,6 +640,10 @@ metrics:
         "start": "2024-01-01",
         "end": "2024-02-15",
         "n_periods": 46,
+        # Roadmap S21: every period of this fit had a value, and the
+        # equality is stated rather than left to a missing key.
+        "n_observed": 46,
+        "unobserved": None,
         # Roadmap S24: which `learn_from: window` interventions pushed the
         # fit past analysis_start — none here, and the empty list says so.
         "extended_for": [],

@@ -666,11 +666,12 @@ arithmetics differ by 0.02% to 10.9% per node, so every rate's `baseline`,
 stated policies. *(i)* A period whose denominator is zero has **no** rate — it
 drops out of both sums, so the window value stays defined where the per-period
 ratio is not; a window with no defined period at all reports
-`undefined_over_window` rather than a number. *(ii)* The **fit refuses** a
-series with undefined periods (`fit_failed`, periods named) rather than
-imputing — filling asserts an observation that does not exist, and dropping the
-row re-dates every later period against the positional spine §2.10 defends;
-`S21` in §4 holds the candidate third option (mask the likelihood). *(iii)* A
+`undefined_over_window` rather than a number. *(ii)* The fit does not impute
+an undefined period — filling asserts an observation that does not exist, and
+dropping the row re-dates every later period against the positional spine §2.10
+defends. Until 2026-11-24 it therefore *refused* such a series (`fit_failed`,
+periods named); since `S21` (§4) it takes the third option and fits through
+the period as a missing observation. *(iii)* A
 rate that declares **no** denominator still gets a number — the mean of defined
 per-period ratios — but the payload labels which arithmetic ran
 (`window_aggregate`: `components` or one of three `period_mean_*` statuses,
@@ -1330,7 +1331,7 @@ scheduled start.
 | S18 | Right-censored metrics — series whose past values restate | ○ open |
 | S19 | Partial pooling across a repeated-cycle grouping | ○ open |
 | S20 | Zero-inflated and count likelihoods | ○ open — disclosure shipped 2026-08-17, per-node likelihood 2026-11-24; zero-inflated variant open |
-| S21 | Fit through undefined periods by masking the likelihood | ○ optional — build on demand |
+| S21 | Fit through undefined periods by masking the likelihood | ✅ closed 2026-11-24 |
 | S22 | k̂'s own Monte-Carlo error, and a seeded manual-fit path | ✅ closed 2026-08-27 |
 | S23 | Reference-window sensitivity — the uncertainty the bootstrap never sees | ✅ closed 2026-09-14 |
 | S24 | Known, dated interventions — a declared step/pulse term in the fit | ✅ closed 2026-09-21 |
@@ -1708,8 +1709,10 @@ open, and why the row stays open: the zero-inflated variant, a Tweedie-type
 likelihood for intermittent currency, the RCA payload and UI naming a node's
 likelihood, and, since the default is still Gaussian, the disclosure stays.
 
-**Fit through undefined periods by masking the likelihood** — `S21`, ○
-optional, build on demand. Roadmap 1.11 settled how a rate behaves when its
+**Fit through undefined periods by masking the likelihood** — `S21`, ✅
+closed 2026-11-24 (account in [roadmap_log S21](roadmap_log.md#s21)). What
+shipped is at the end of this entry; the entry as it was argued follows.
+Roadmap 1.11 settled how a rate behaves when its
 denominator is legitimately zero: the fit *refuses* rather than imputes
 (`fit_failed`, periods named), because imputing fabricates an observation and
 dropping the row re-dates every later period. That refusal is honest, and there
@@ -1726,6 +1729,31 @@ probabilistic and gappy), and because two questions must be settled first:
 `fit_quality` should carry the observed-period count (a fit on 60 of 100
 periods is not a fit on 100), and `MIN_FIT_PERIODS` must count *observed*
 periods, or the floor is not a floor.
+
+*Shipped 2026-11-24.* An undefined period is a missing observation. Under NUTS
+both Kalman filters (level and S8's local linear trend) predict without
+updating there. That is the exact marginal likelihood of the observed periods,
+checked against the dense Gaussian with those rows removed. FFBS and the
+Durbin–Koopman simulation smoother use the missing-observation recursion. Under
+ADVI and S20's likelihoods the explicit latent's likelihood is indexed to the
+observed periods, and the two paths agree within four Monte-Carlo standard
+errors on a planted world with gaps in the target and the parent, for both
+trend kinds. The two questions were settled as asked. `MIN_FIT_PERIODS` counts
+observed periods. Every fit carries `n_observed` beside `n_periods`, on every
+surface that shows the fit, but `fit_quality` does not move: a fit through dark
+periods is correct and honestly wider, which is collinearity's argument. Two
+decisions the entry did not anticipate. **A parent's undefined period makes the
+child's period unobserved**, since the regression has no value there. Refusing
+would cost the child its posterior for another series' gap, and imputing the
+regressor invents one. **A fit more than half unobserved is still refused.**
+That cap is not a statistical bound. On a planted world (12 seeds per share,
+undefined periods at random and, separately, concentrated where the level was
+low), the coefficient's interval covered in 10–11 of 12 fits up to 60%
+unobserved, against 10 of 12 fully observed, widening from 0.28 to 0.35 with no
+bias. Past half, most of the level is interpolation and the series is sparser
+than its grain. On the planted weekly world (84 of 110 weeks observed) the
+coefficient came back 0.85 [0.72, 1.00] against a planted 0.8, `fit_quality`
+ok, where before the node had no posterior at all.
 
 **Known, dated interventions** — `S24`, ✅ closed 2026-09-21
 ([`step_change_design.md`](step_change_design.md); account in
@@ -1837,7 +1865,8 @@ divergences are gone (calibration worlds: 59 of 72 fits diverged before, 24 afte
 19.1s. Two consequences for this paper, both made in the same change: §2.2's
 diagnostics paragraph says that R̂ and ESS are computed over
 the sampled parameters rather than the recovered trend states, and S21's
-likelihood masking becomes the filter skipping an update (still open). Gaussian
+likelihood masking becomes the filter skipping an update (shipped that way
+2026-11-24). Gaussian
 likelihoods only: a node declaring one of S20's likelihoods keeps the explicit
 latent, and S8's slope is marginalized alongside the level.
 
@@ -1908,6 +1937,7 @@ Newest first. Material changes only — typo and wording fixes are not logged.
 
 | Date | Change |
 |---|---|
+| 2026-11-24 | **S21 shipped: a node is fitted through its undefined periods instead of being refused.** §2's account of roadmap 1.11 carries a dated amendment to consequence *(ii)*, which said the fit refuses. §4's table moves S21 to closed, and the §4.2 entry gains what shipped: the filter skips the update, the explicit latent masks its likelihood, the two agree within MC error, the floor counts observed periods, the observed count rides every surface without moving `fit_quality`, a parent's undefined period masks the child's, and a measured-not-statistical cap refuses past half. The S25 note's "(still open)" is resolved. No §3.2 weakness cited S21, so none changes. |
 | 2026-11-24 | **Two per-node opt-ins to the model: a slope in the trend (roadmap S8, shipped) and a non-Gaussian likelihood (S20, first half).** §2.1 gains a note on what each changes and where each is refused; §3.2 #11 moves to partially addressed, with the measured reason the flat level stays the default (a slope is wrong on rates); §4's table, the §4.2 entries for S8 and S20, and the S25 note say what shipped and what is still open. S20 stays open for the zero-inflated variant, intermittent currency and naming the likelihood on the payload. |
 | 2026-11-23 | **A stock fetched at a coarse grain was summed over each period (roadmap C66).** §2.9's "stock takes the last value" carries a dated correction: it held where breakdown resampled, and not where the provider aggregated a node's own series, which a weekly `SUM` over daily snapshots made about 7x the level. Not a §3.2 weakness — a data-boundary defect, now refused at load (by name, with remedies) or warned about where the provider's definitions are not visible. |
 | 2026-11-18 | **A correctness defect outside the statistics, recorded because it falsified a strength this paper claims (roadmap C65).** §3.1's "deterministic and reproducible" carries a dated correction: through 0.3.0, with a compile cache shared between processes, PyTensor 2.38.2 could load one fit's compiled function for another, and the engine returned the first fit's posterior for the second with clean convergence diagnostics. Not a §3.2 weakness and not a modeling limitation: the model was right and a different one was executed. Fixed in 0.3.1 by requiring PyTensor 2.38.3 and never reading a cache an older version wrote. The only diagnostic that noticed was S3's posterior predictive check. |

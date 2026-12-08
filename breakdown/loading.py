@@ -557,8 +557,8 @@ def report_undefined_periods(parser, data: GrainedData) -> None:
             "Metric '%s': %d of %d %s period(s) are genuinely undefined — its "
             "denominator '%s' is zero there, so there is no rate to report. "
             "They are excluded from window aggregates (which recompute from "
-            "components) and make the metric unfittable over any window "
-            "containing them.",
+            "components) and are fitted through as missing observations "
+            "(roadmap S21), never imputed.",
             name,
             len(genuinely),
             len(series),

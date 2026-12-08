@@ -54,13 +54,19 @@ def _enforce_fit_length(
     max_lag: int,
     fit_end: Optional[str],
     fit_start: Optional[str] = None,
+    n_unobserved: int = 0,
 ) -> None:
     """Refuse a fit that would train on fewer than `MIN_FIT_PERIODS` periods.
 
     One check on the one path every fit takes, counting what the fit will
     actually train on: whole periods at the node's own grain surviving the
     inner join with its parents (`GrainedData.fit_frame`), then the `fit_end`
-    whole-period cut, then the lag trim. It used to be two checks — one behind
+    whole-period cut, then the lag trim, then — since roadmap S21 — the
+    periods with no observation (`n_unobserved`, see `_observation_mask`).
+    The floor counts *observed* periods: a fit through undefined periods has
+    a likelihood term only for the ones with a value, and a floor on spine
+    periods would let ten periods with three values in them through.
+    It used to be two checks — one behind
     `fit_end is not None`, one behind `lags` — so neither `POST /analyze`'s
     default nor `run_scenario`'s ever ran it, and a three-observation series
     fitted and reported `fit_quality: "ok"` while `breakdown doctor` called the
@@ -78,7 +84,7 @@ def _enforce_fit_length(
     still returned is an invitation to use it, which is the failure mode this
     project exists to avoid.
     """
-    n_fit = n_windowed - max_lag
+    n_fit = n_windowed - max_lag - n_unobserved
     if n_fit >= MIN_FIT_PERIODS:
         return
     how = [f"{n_joined} whole {grain} periods cover '{target}' and its parents"]
@@ -93,8 +99,14 @@ def _enforce_fit_length(
         how.append(f"{n_windowed} of them start on or after the node's fit_start={fit_start}")
     if max_lag:
         how.append(f"the {max_lag}-period max lag trims {max_lag} more")
+    if n_unobserved:
+        how.append(
+            f"{n_unobserved} of the periods left have no value to fit on "
+            f"(undefined in '{target}' or in a parent it reads)"
+        )
     raise ValueError(
-        f"Only {n_fit} whole {grain} periods to fit '{target}' on "
+        f"Only {n_fit} {'observed ' if n_unobserved else ''}whole {grain} periods "
+        f"to fit '{target}' on "
         f"(need >= {MIN_FIT_PERIODS})."
         + (" " + "; ".join(how) + "." if len(how) > 1 else "")
         + " The model carries one latent trend state per period, so a series "
@@ -190,6 +202,32 @@ class FitResult:
     # `parser.LIKELIHOODS`). Anything that rebuilds a predictive distribution
     # from the trace reads this and draws through `observation_draws`.
     likelihood: str = "gaussian"
+    # Roadmap S21: one boolean per period in `dates` — whether the period had
+    # a value the likelihood conditioned on (see `_observation_mask`). None on
+    # a FitResult built by hand, which reads as every period observed.
+    # `diagnostics["unobserved"]` is its disclosure.
+    observed: Optional[np.ndarray] = None
+
+
+def fit_window_record(fit: "FitResult") -> Dict[str, Any]:
+    """The periods a fit trained on, in the shape every surface publishes.
+
+    `start`/`end`/`n_periods` are the fitted spine. `n_observed` (roadmap
+    S21) is how many of those periods had a value the likelihood conditioned
+    on — equal to `n_periods` on a fully observed fit, and always present so
+    the equality is stated rather than inferred. `unobserved` is the
+    disclosure block (`diagnostics["unobserved"]`) or None. One builder, so
+    the RCA node and `GET /metrics/{name}` cannot count differently.
+    """
+    n_periods = int(len(fit.dates))
+    observed = getattr(fit, "observed", None)
+    return {
+        "start": str(fit.dates[0].date()),
+        "end": str(fit.dates[-1].date()),
+        "n_periods": n_periods,
+        "n_observed": int(np.asarray(observed).sum()) if observed is not None else n_periods,
+        "unobserved": (fit.diagnostics or {}).get("unobserved"),
+    }
 
 
 def scale_prior_params(distribution: str, params: Dict[str, Any], scale: float) -> Dict[str, Any]:
@@ -870,52 +908,205 @@ def _advi_diagnostics(
     return diagnostics
 
 
+def _shown_dates(dates: pd.DatetimeIndex, k: int = 5) -> str:
+    return ", ".join(str(d.date()) for d in dates[:k]) + (", …" if len(dates) > k else "")
+
+
 def _validate_columns(data: pd.DataFrame, cols: List[str]) -> None:
     """Refuse a fit frame the model cannot train on, naming what is wrong.
 
-    The NaN branch is the fit's stated policy for an **undefined period**
-    (roadmap 1.11c): a rate whose denominator was legitimately zero has no
-    value there, and there is no imputation of it that is not a fabricated
-    observation — a zero, a forward-fill and an interpolation each assert
-    something the data does not say, and the model would then report posterior
-    uncertainty that does not include the invention. Dropping the row is worse
-    still: `t = arange(len(y))`, the lag shifts and the seasonal design are all
-    positional, so deleting a period silently re-dates every period after it.
-
-    So the node is **unfittable over a window containing one**, and says so.
-    `run_rca` turns this `ValueError` into that node's `fit_failed` status with
-    the message attached, so one undefined period costs one node's attribution
-    and nothing else; `POST /analyze/{name}` turns it into a 422 naming the
-    periods and the remedy (a later `--start-date`, or a `fit_end` before them).
+    A `NaN` is **not** refused here any more (roadmap S21). It is an
+    undefined period — a rate whose denominator was legitimately zero — and
+    the fit conditions on the periods that have a value instead
+    (`_observation_mask`). An infinity is a different thing: no metric is
+    infinite, so a `±inf` is a broken value from upstream (a division the
+    source did without `NULLIF`), and treating it as merely missing would
+    pass a defect off as a fact about the world (rule 1). It is refused, by
+    column and date.
     """
     missing = [c for c in cols if c not in data.columns]
     if missing:
         raise ValueError(f"Columns missing from data: {missing}")
-    with_nan = [c for c in cols if data[c].isna().any()]
-    if not with_nan:
-        return
     detail = []
-    for c in with_nan:
-        bad = pd.DatetimeIndex(data.loc[data[c].isna(), "date"]) if "date" in data else None
+    for c in cols:
+        vals = data[c].to_numpy(dtype=float)
+        bad = np.isinf(vals)
+        if not bad.any():
+            continue
         when = (
-            ""
-            if bad is None
-            else " ("
-            + ", ".join(str(d.date()) for d in bad[:5])
-            + (", …" if len(bad) > 5 else "")
-            + ")"
+            f" ({_shown_dates(pd.DatetimeIndex(data.loc[bad, 'date']))})" if "date" in data else ""
         )
-        n = int(data[c].isna().sum())
-        detail.append(f"'{c}' on {n} period(s){when}")
+        detail.append(f"'{c}' on {int(bad.sum())} period(s){when}")
+    if detail:
+        raise ValueError(
+            "Cannot fit over infinite values: "
+            + "; ".join(detail)
+            + ". No metric is infinite, so this is a value the source computed "
+            "wrongly — usually a ratio divided by a zero without `NULLIF`, which "
+            "should have been undefined (NULL). Fix it at the source; an "
+            "undefined period is fitted through, an infinite one is not a value."
+        )
+
+
+#: Roadmap S21. The largest share of a fit window's periods that may be
+#: unobserved (undefined in the target, or in a parent the period's regression
+#: needs) before the fit is refused rather than fitted through.
+#:
+#: Not a statistical bound. Measured 2026-11-24 on a planted world (120 daily
+#: periods, `y = 0.5 x + level + noise`, 12 seeds per share, NUTS), with the
+#: undefined periods placed at random and, separately, concentrated where the
+#: level is low (a quiet week is the likelier zero-denominator week): the
+#: coefficient's 95% interval covered the planted 0.5 in 10-11 of 12 fits at
+#: every share from 0% to 60% (10 of 12 fully observed — the small-sample
+#: baseline), with no bias beyond 0.02 and its width growing from 0.28 to
+#: 0.35. At 75% it still covered 10 and 9 of 12, width 0.41, with divergences
+#: rising (12 across the 12 fits, against none fully observed). So the
+#: posterior stays honest well past the line; the line is where the
+#: *question* changes. The model keeps one
+#: latent level state per period, so beyond half the states are informed by
+#: the prior walk more than by an observation of their own, and the RCA
+#: trend delta reads those states. And a series undefined in most periods
+#: at its grain is a sparse event series at that grain — the same metric one
+#: grain coarser is defined, and is the model to fit. Half is where both of
+#: those become the normal case rather than the exception; it is the
+#: `_MEAN_SCALED_MAX_ZERO_SHARE` line for the same reason (a series that is
+#: mostly not what the model describes).
+MAX_UNOBSERVED_SHARE = 0.5
+
+#: Unobserved dates a payload lists before saying how many more there were.
+#: The count and the per-series split are always exact.
+_UNOBSERVED_DATES_SHOWN = 20
+
+
+def _observation_mask(
+    defn: MetricDefinition,
+    target: str,
+    parents: List[str],
+    data: pd.DataFrame,
+) -> Tuple[np.ndarray, Dict[str, int]]:
+    """Roadmap S21: which fitted periods are observed, and why the rest are not.
+
+    Returns `(observed, by_series)`: `observed` is one boolean per period the
+    fit trains on — after the lag trim, aligned with `_prepare_series`'s `y`
+    — and `by_series` counts, per series, the periods it made unobserved
+    (`{name: n}`, only series with any). A period can be counted under more
+    than one series; the union is `~observed`.
+
+    A period is **unobserved** when the value its likelihood term needs does
+    not exist:
+
+    - the **target** is undefined there — the case S21 is for: a rate whose
+      denominator was zero has no value, and is a missing observation of the
+      latent level, which keeps its state;
+    - a **parent** is undefined there, read at its lag — the policy for
+      parents, and a decision rather than a consequence. The regression is
+      conditional on the parents: `y[t] = ... + x[t] beta + eps`. At a period
+      with no `x[t]` the mean function has no value, so the period carries no
+      observation *of this model*, and the child's own value there is set
+      aside (it still has its row; the level still has its state). The two
+      alternatives were worse: refusing costs the child its whole posterior
+      for a gap in somebody else's series, and imputing `x[t]` invents a
+      regressor value the posterior would not know to widen for (rule 1).
+      Setting the period aside discards information and invents none, and
+      `by_series` names the parent, so the reader can see whose gap it was.
+    - for a **formula** node, the residual `target - formula(parents)` is
+      not finite even though every input is defined (a zero denominator
+      inside the formula): `by_series["<formula>"]`. The identity has no
+      value there, which is the same fact.
+
+    No other value is ever treated as unobserved: an infinity is refused by
+    `_validate_columns` before this runs.
+    """
+    lags = defn.lags
+    max_lag = max(lags.values(), default=0)
+    n = max(len(data) - max_lag, 0)
+    unobserved = np.zeros(n, dtype=bool)
+    by_series: Dict[str, int] = {}
+    columns = [(target, data[target].to_numpy(dtype=float)[max_lag:])]
+    shifted = {p: data[p].shift(lags.get(p, 0)).to_numpy(dtype=float)[max_lag:] for p in parents}
+    columns += list(shifted.items())
+    for name, vals in columns:
+        bad = np.isnan(vals)
+        if bad.any():
+            by_series[name] = int(bad.sum())
+            unobserved |= bad
+    if defn.formula and parents and n:
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            residual = columns[0][1] - eval_formula(defn.formula, shifted)
+        bad = ~np.isfinite(residual) & ~unobserved
+        if bad.any():
+            by_series["<formula>"] = int(bad.sum())
+            unobserved |= bad
+    return ~unobserved, by_series
+
+
+def _unobserved_record(
+    target: str,
+    grain: str,
+    dates: pd.DatetimeIndex,
+    observed: np.ndarray,
+    by_series: Dict[str, int],
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """The disclosure for a fit that ran through unobserved periods.
+
+    `(None, [])` on a fully observed fit. Otherwise the block every surface
+    copies — counts, the share, which series made which many periods
+    unobserved, and the dates (the first `_UNOBSERVED_DATES_SHOWN`, with
+    `dates_truncated` saying whether that is all of them) — and one sentence
+    of prose for the `unobserved_warnings` channel. Sized by the tree and that
+    cap, never by the loaded window (rule 2's reasoning: this rides on every
+    RCA node and every MCP payload).
+    """
+    n_periods = int(len(observed))
+    n_unobserved = int((~observed).sum())
+    if not n_unobserved:
+        return None, []
+    missing = pd.DatetimeIndex(dates)[~observed]
+    share = n_unobserved / n_periods
+    record = {
+        "n_unobserved": n_unobserved,
+        "share": share,
+        "by_series": dict(by_series),
+        "dates": [str(d.date()) for d in missing[:_UNOBSERVED_DATES_SHOWN]],
+        "dates_truncated": n_unobserved > _UNOBSERVED_DATES_SHOWN,
+    }
+    whose = "; ".join(
+        f"'{name}' undefined on {k}" if name != "<formula>" else f"the formula not finite on {k}"
+        for name, k in by_series.items()
+    )
+    msg = (
+        f"'{target}' was fitted on {n_periods - n_unobserved} observed of {n_periods} "
+        f"{grain} periods ({share:.0%} unobserved: {whose}; {_shown_dates(missing)}). "
+        "The model's level keeps a state at every period and its likelihood skips "
+        "the ones with no value, so nothing was imputed and no period was re-dated; "
+        "its intervals are wider where the series is dark, and its posterior "
+        "predictive check covers the observed periods only (see docs/model.md)."
+    )
+    return record, [msg]
+
+
+def _enforce_unobserved_share(
+    target: str,
+    grain: str,
+    dates: pd.DatetimeIndex,
+    observed: np.ndarray,
+    by_series: Dict[str, int],
+) -> None:
+    """Refuse a fit more than `MAX_UNOBSERVED_SHARE` unobserved, with the remedy."""
+    n_periods = len(observed)
+    n_unobserved = int((~observed).sum())
+    if not n_periods or n_unobserved / n_periods <= MAX_UNOBSERVED_SHARE:
+        return
+    whose = "; ".join(f"'{name}' on {k}" for name, k in by_series.items())
     raise ValueError(
-        "Cannot fit over undefined periods: "
-        + "; ".join(detail)
-        + ". A period with no value cannot be trained on and cannot be imputed "
-        "without inventing an observation the source never made — and dropping "
-        "it would re-date every later period, since model time, lags and the "
-        "seasonal design are all positional. Narrow the fit window to defined "
-        "periods (a later --start-date, or an earlier fit_end), or give the "
-        "metric a source that covers them."
+        f"'{target}' is undefined on {n_unobserved} of its {n_periods} fitted {grain} "
+        f"periods ({n_unobserved / n_periods:.0%}; {whose}; "
+        f"{_shown_dates(pd.DatetimeIndex(dates)[~observed])}), more than the "
+        f"{MAX_UNOBSERVED_SHARE:.0%} a fit runs through. Beyond that most of the "
+        "model's level is interpolated rather than observed, and a series that "
+        f"has no value in most {grain}s is a sparser series than its grain: "
+        "declare it one grain coarser, where its periods are defined, or narrow "
+        "the window to the stretch where it is."
     )
 
 
@@ -1442,6 +1633,7 @@ def _ppc_band(
     y_std: float,
     is_residual: bool,
     target: str,
+    observed: Optional[np.ndarray] = None,
 ) -> Optional[Dict[str, Any]]:
     """Roadmap S10: the per-period material for an observed-vs-replicated plot.
 
@@ -1473,20 +1665,32 @@ def _ppc_band(
     an RCA fit deliberately stops before the analysis window. Two arrays of
     different length, silently zipped, is a chart that is wrong everywhere
     after the first missing period.
+
+    **Unobserved periods** (roadmap S21; `observed` is the fit's mask, `y_rep`
+    then covers the observed periods only). The arrays still span every
+    fitted period, so `dates` stays the calendar, and both `observed` and the
+    quantiles are `null` at an unobserved one, listed by index in
+    `unobserved`. That gap is not the one the rule above forbids: it is
+    deliberate, named, and true — no value was observed there and the check
+    compared nothing there. `n_observed` is what the caption counts.
     """
     if y_rep is None:
         return None
 
     y = np.asarray(y, dtype=float)
-    n = len(y)
+    n_spine = len(y)
+    seen = np.ones(n_spine, dtype=bool) if observed is None else np.asarray(observed, dtype=bool)
+    n = int(seen.sum())
     reason = ""
-    if y_rep.ndim != 2 or y_rep.shape[1] != n:
+    if len(seen) != n_spine:
+        reason = f"an observation mask of {len(seen)} periods does not match {n_spine} fitted"
+    elif y_rep.ndim != 2 or y_rep.shape[1] != n:
         reason = (
             f"replicated series of shape {getattr(y_rep, 'shape', None)} do not match the "
             f"{n} fitted periods"
         )
-    elif len(dates) != n:
-        reason = f"{len(dates)} fitted dates do not match the {n} fitted periods"
+    elif len(dates) != n_spine:
+        reason = f"{len(dates)} fitted dates do not match the {n_spine} fitted periods"
     if reason:
         msg = (
             f"The posterior predictive band for '{target}' was not stored: {reason}. The "
@@ -1496,7 +1700,7 @@ def _ppc_band(
         return {"reason": reason}
 
     # Raw units, so the chart shares an axis with the metric's own history.
-    observed = y * y_std + y_mean
+    observed = y[seen] * y_std + y_mean
     qs = np.quantile(y_rep, list(_PPC_BAND_QUANTILES.values()), axis=0) * y_std + y_mean
 
     if not np.isfinite(observed).all() or not np.isfinite(qs).all():
@@ -1508,8 +1712,7 @@ def _ppc_band(
         logger.warning(msg)
         return {"reason": reason}
 
-    replicated = {name: qs[i].tolist() for i, name in enumerate(_PPC_BAND_QUANTILES)}
-    lo, hi = np.asarray(replicated["lo95"]), np.asarray(replicated["hi95"])
+    lo, hi = qs[0], qs[-1]
     # The periods the model's own 95% predictive interval misses. Published as
     # indices and deliberately without a threshold, band or verdict of its own:
     # S3's p-values are the verdict on this fit, and a second thresholded
@@ -1517,16 +1720,29 @@ def _ppc_band(
     # answering twice (the rule S22 was written for). It is here so the chart
     # can mark the periods and caption how many there are, which is a
     # description of the picture rather than a claim about the model.
-    outside = [int(i) for i in np.flatnonzero((observed < lo) | (observed > hi))]
+    spine_idx = np.flatnonzero(seen)
+    outside = [int(spine_idx[i]) for i in np.flatnonzero((observed < lo) | (observed > hi))]
+
+    def on_spine(values: np.ndarray) -> List[Optional[float]]:
+        full: List[Optional[float]] = [None] * n_spine
+        for i, v in zip(spine_idx, values.tolist()):
+            full[i] = v
+        return full
+
+    replicated = {name: on_spine(qs[i]) for i, name in enumerate(_PPC_BAND_QUANTILES)}
 
     return {
         "dates": [d.strftime("%Y-%m-%d") for d in pd.DatetimeIndex(dates)],
-        "observed": observed.tolist(),
+        "observed": on_spine(observed),
         "quantiles": dict(_PPC_BAND_QUANTILES),
         "replicated": replicated,
         "outside": outside,
         "n_draws": int(y_rep.shape[0]),
-        "n_periods": n,
+        "n_periods": n_spine,
+        # Roadmap S21: how many of those periods had a value the check could
+        # compare, and which did not (indices into `dates`).
+        "n_observed": n,
+        "unobserved": [int(i) for i in np.flatnonzero(~seen)],
         # "metric" | "formula_residual" — see the docstring. Not a boolean:
         # a third fitted quantity later gets a name here rather than a second
         # flag beside this one.
@@ -1669,6 +1885,7 @@ def _posterior_predictive_draws(
     likelihood: str = "gaussian",
     y_mean: float = 0.0,
     y_std: float = 1.0,
+    observed: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[str]]:
     """Replicated series and the matching mean function, for S3.
 
@@ -1697,6 +1914,13 @@ def _posterior_predictive_draws(
     against, to hold values that are an exact function of variables already
     there.
 
+    `observed` (roadmap S21): when some periods were unobserved, both arrays
+    come back over the **observed periods only**, `(n_draws, n_observed)`. The
+    explicit latent's observed node already covers only those; the numpy
+    paths subset the mean before drawing. A replicate at an unobserved period
+    would be compared with nothing, and at a period whose parent is undefined
+    its mean function holds a placeholder rather than a regressor value.
+
     Returns `(y_rep, mu, None)`, or `(None, None, reason)` if either could not
     be produced — never a partial or invented result.
     """
@@ -1711,6 +1935,8 @@ def _posterior_predictive_draws(
 
         mu = _mean_function_draws(post, X, defn, t, X_iv)
         mu += post["trend"].values.reshape(-1, len(t))
+        if observed is not None:
+            mu = mu[:, np.asarray(observed, dtype=bool)]
 
         if marginalized:
             rng = np.random.default_rng(_seed_stream(random_seed, _PPC_STREAM))
@@ -1731,7 +1957,7 @@ def _posterior_predictive_draws(
                 random_seed=random_seed,
                 progressbar=False,
             )
-            y_rep = pp.posterior_predictive["obs"].values.reshape(-1, len(t))
+            y_rep = pp.posterior_predictive["obs"].values.reshape(-1, mu.shape[1])
 
         if mu.shape != y_rep.shape:
             return (
@@ -1804,7 +2030,9 @@ def _level_is_marginalized(inference_method: str, likelihood: str = "gaussian") 
     return inference_method == "nuts" and likelihood == "gaussian"
 
 
-def _kalman_local_level_loglik(r: Any, sigma_trend: Any, sigma_obs: Any) -> Any:
+def _kalman_local_level_loglik(
+    r: Any, sigma_trend: Any, sigma_obs: Any, observed: Optional[np.ndarray] = None
+) -> Any:
     """`log p(r | sigma_trend, sigma_obs)` with the local level integrated out.
 
     `r = y - mu` is the series the level has to explain. A scalar Kalman
@@ -1813,6 +2041,16 @@ def _kalman_local_level_loglik(r: Any, sigma_trend: Any, sigma_obs: Any) -> Any:
     `P *= 1 - K`; accumulate `-0.5 (log 2 pi F + v^2 / F)`. Started at
     `a0 = 0, P0 = 0`, so the first prediction is `N(0, sigma_trend^2)` —
     exactly the explicit model's `level[0] = sigma_trend * z[0]`.
+
+    `observed` (roadmap S21) is a boolean per period, or None when every
+    period was observed. At an unobserved period the filter **predicts and
+    does not update**: the gain is zero, so the level carries forward with its
+    variance grown by `sigma_trend^2`, and the period adds nothing to the
+    likelihood. That is the exact marginal likelihood of the observed periods
+    alone (Durbin & Koopman 2012, §4.10) — the model the explicit latent
+    defines with its likelihood restricted to `y[observed]`. `r` must still be
+    finite everywhere (a NaN times a zero gain is NaN); `fit_metric` places a
+    zero at each unobserved period that no term reads.
 
     Must be compiled with the numba backend (`fit_metric` passes
     `compile_kwargs={"mode": "NUMBA"}`): under the C backend the scan's
@@ -1825,15 +2063,30 @@ def _kalman_local_level_loglik(r: Any, sigma_trend: Any, sigma_obs: Any) -> Any:
     s2 = sigma_trend**2
     o2 = sigma_obs**2
 
-    def step(r_t, a, P, s2, o2):
-        P = P + s2
-        F = P + o2
-        v = r_t - a
-        K = P / F
-        return a + K * v, P * (1 - K), -0.5 * (pt.log(2 * np.pi * F) + v**2 / F)
+    if observed is None:
+        # The fully observed filter exactly as it was before S21, so a fit
+        # with no unobserved period compiles the identical graph.
+        def step(r_t, a, P, s2, o2):
+            P = P + s2
+            F = P + o2
+            v = r_t - a
+            K = P / F
+            return a + K * v, P * (1 - K), -0.5 * (pt.log(2 * np.pi * F) + v**2 / F)
+
+        sequences = [r]
+    else:
+
+        def step(r_t, m_t, a, P, s2, o2):
+            P = P + s2
+            F = P + o2
+            v = r_t - a
+            K = m_t * P / F
+            return a + K * v, P * (1 - K), m_t * -0.5 * (pt.log(2 * np.pi * F) + v**2 / F)
+
+        sequences = [r, pt.as_tensor(np.asarray(observed, dtype=np.float64))]
 
     kwargs = dict(
-        sequences=[r],
+        sequences=sequences,
         outputs_info=[pt.zeros(()), pt.zeros(()), None],
         non_sequences=[s2, o2],
     )
@@ -1847,7 +2100,11 @@ def _kalman_local_level_loglik(r: Any, sigma_trend: Any, sigma_obs: Any) -> Any:
 
 
 def _ffbs_local_level(
-    r: np.ndarray, s2: np.ndarray, o2: np.ndarray, rng: np.random.Generator
+    r: np.ndarray,
+    s2: np.ndarray,
+    o2: np.ndarray,
+    rng: np.random.Generator,
+    observed: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """One exact draw of `level | r, theta` per posterior draw, vectorized.
 
@@ -1862,6 +2119,11 @@ def _ffbs_local_level(
     The posterior variances are written in their subtraction-free forms
     (`P (1 - K) = P_pred o2 / F`, `P - J P = P s2 / (P + s2)`), so a
     near-deterministic level cannot produce a negative variance.
+
+    `observed` (roadmap S21): at an unobserved period the filtered moments are
+    the predicted ones — no update — and the backward pass is unchanged, so
+    the level there is drawn from its conditional given the observed periods
+    either side of it, wider the further it sits from one.
     """
     n, T = r.shape
     a_f = np.empty((n, T))
@@ -1870,10 +2132,13 @@ def _ffbs_local_level(
     P = np.zeros(n)
     for t in range(T):
         P_pred = P + s2
-        F = P_pred + o2
-        K = P_pred / F
-        a = a + K * (r[:, t] - a)
-        P = P_pred * o2 / F
+        if observed is not None and not observed[t]:
+            P = P_pred
+        else:
+            F = P_pred + o2
+            K = P_pred / F
+            a = a + K * (r[:, t] - a)
+            P = P_pred * o2 / F
         a_f[:, t] = a
         P_f[:, t] = P
 
@@ -1958,7 +2223,12 @@ def trend_kind(dag: nx.DiGraph, target: str) -> str:
 
 
 def _kalman_local_linear_loglik(
-    r: Any, sigma_trend: Any, sigma_slope: Any, sigma_obs: Any, slope0_sd: float = _SLOPE0_SD
+    r: Any,
+    sigma_trend: Any,
+    sigma_slope: Any,
+    sigma_obs: Any,
+    slope0_sd: float = _SLOPE0_SD,
+    observed: Optional[np.ndarray] = None,
 ) -> Any:
     """`log p(r | sigma_trend, sigma_slope, sigma_obs)`, level and slope integrated out.
 
@@ -1975,6 +2245,11 @@ def _kalman_local_linear_loglik(
     Started at `a = 0`, `P = diag(0, slope0_sd^2)`: the level starts at zero as
     the local level does, and the slope before the first period carries its
     prior. `sigma_slope` may be an exact zero (the fixed-drift limit).
+
+    `observed` (roadmap S21) works as in `_kalman_local_level_loglik`: at an
+    unobserved period both states are predicted and not updated — the level
+    moves on by the slope and both variances grow — and the period adds
+    nothing to the likelihood.
     """
     import pytensor
     import pytensor.tensor as pt
@@ -1983,27 +2258,55 @@ def _kalman_local_linear_loglik(
     q2 = sigma_slope**2
     o2 = sigma_obs**2
 
-    def step(r_t, a1, a2, P11, P12, P22, s2, q2, o2):
-        a1 = a1 + a2
-        P11 = P11 + 2 * P12 + P22 + s2
-        P12 = P12 + P22
-        P22 = P22 + q2
-        F = P11 + o2
-        v = r_t - a1
-        K1 = P11 / F
-        K2 = P12 / F
-        return (
-            a1 + K1 * v,
-            a2 + K2 * v,
-            P11 * o2 / F,
-            P12 * o2 / F,
-            P22 - K2 * P12,
-            -0.5 * (pt.log(2 * np.pi * F) + v**2 / F),
-        )
+    if observed is None:
+        # The fully observed filter exactly as it was before S21.
+        def step(r_t, a1, a2, P11, P12, P22, s2, q2, o2):
+            a1 = a1 + a2
+            P11 = P11 + 2 * P12 + P22 + s2
+            P12 = P12 + P22
+            P22 = P22 + q2
+            F = P11 + o2
+            v = r_t - a1
+            K1 = P11 / F
+            K2 = P12 / F
+            return (
+                a1 + K1 * v,
+                a2 + K2 * v,
+                P11 * o2 / F,
+                P12 * o2 / F,
+                P22 - K2 * P12,
+                -0.5 * (pt.log(2 * np.pi * F) + v**2 / F),
+            )
+
+        sequences = [r]
+    else:
+
+        def step(r_t, m_t, a1, a2, P11, P12, P22, s2, q2, o2):
+            a1 = a1 + a2
+            P11 = P11 + 2 * P12 + P22 + s2
+            P12 = P12 + P22
+            P22 = P22 + q2
+            F = P11 + o2
+            v = r_t - a1
+            K1 = m_t * P11 / F
+            K2 = m_t * P12 / F
+            # `1 - m + m o2 / F` is `o2 / F` at an observed period and `1` at
+            # an unobserved one: the subtraction-free update, or none.
+            shrink = 1 - m_t + m_t * o2 / F
+            return (
+                a1 + K1 * v,
+                a2 + K2 * v,
+                P11 * shrink,
+                P12 * shrink,
+                P22 - K2 * P12,
+                m_t * -0.5 * (pt.log(2 * np.pi * F) + v**2 / F),
+            )
+
+        sequences = [r, pt.as_tensor(np.asarray(observed, dtype=np.float64))]
 
     zero = pt.zeros(())
     kwargs = dict(
-        sequences=[r],
+        sequences=sequences,
         outputs_info=[zero, zero, zero, zero, pt.as_tensor(np.float64(slope0_sd) ** 2), None],
         non_sequences=[s2, q2, o2],
     )
@@ -2021,6 +2324,7 @@ def _sample_local_linear(
     o2: np.ndarray,
     rng: np.random.Generator,
     slope0_sd: float = _SLOPE0_SD,
+    observed: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """One exact draw of `(level, last slope) | r, theta` per posterior draw.
 
@@ -2049,6 +2353,12 @@ def _sample_local_linear(
     nothing but the scalar innovation variance `F = P11 + sigma_obs^2 > 0`.
     The forward pass is the filter of `_kalman_local_linear_loglik`, carried
     in its predicted form.
+
+    `observed` (roadmap S21): at an unobserved period the innovation is
+    absent — `F^-1 = 0`, so the gain is zero and `L = T` — which is Durbin &
+    Koopman's (2012, §4.10) treatment of a missing observation in both
+    passes. The prior path `x+` is still simulated at every period; only the
+    smoothing of the difference skips the periods with nothing to smooth.
     """
     r, s2, q2, o2 = (np.asarray(x, dtype=np.float64) for x in (r, s2, q2, o2))
     n, T = r.shape
@@ -2076,19 +2386,24 @@ def _sample_local_linear(
     P11 = v0 + s2
     P12 = np.full(n, v0)
     P22 = v0 + q2
+    seen = np.ones(T, dtype=bool) if observed is None else np.asarray(observed, dtype=bool)
     for t in range(T):
         F = P11 + o2
-        v = resid[:, t] - a1
+        v = resid[:, t] - a1 if seen[t] else np.zeros(n)
         A1[:, t], P11s[:, t], P12s[:, t], V[:, t] = a1, P11, P12, v
         if t == T - 1:
             break
-        k2 = P12 / F
-        # Filtered, then one step on: T = [[1, 1], [0, 1]], Q = diag(s2, q2).
-        f1 = a1 + (P11 / F) * v
-        f2 = a2 + k2 * v
-        f11 = P11 * o2 / F
-        f12 = P12 * o2 / F
-        f22 = np.maximum(P22 - k2 * P12, 0.0)
+        if seen[t]:
+            k2 = P12 / F
+            # Filtered, then one step on: T = [[1, 1], [0, 1]], Q = diag(s2, q2).
+            f1 = a1 + (P11 / F) * v
+            f2 = a2 + k2 * v
+            f11 = P11 * o2 / F
+            f12 = P12 * o2 / F
+            f22 = np.maximum(P22 - k2 * P12, 0.0)
+        else:
+            # Nothing to filter on: the filtered moments are the predicted ones.
+            f1, f2, f11, f12, f22 = a1, a2, P11, P12, P22
         a1, a2 = f1 + f2, f2
         P11 = f11 + 2 * f12 + f22 + s2
         P12 = f12 + f22
@@ -2100,10 +2415,14 @@ def _sample_local_linear(
     rho2 = np.zeros(n)
     for t in range(T - 1, -1, -1):
         p11, p12 = P11s[:, t], P12s[:, t]
-        F = p11 + o2
-        k1 = (p11 + p12) / F
-        k2 = p12 / F
-        rho1, rho2 = V[:, t] / F + (1 - k1) * rho1 - k2 * rho2, rho1 + rho2
+        if seen[t]:
+            F = p11 + o2
+            k1 = (p11 + p12) / F
+            k2 = p12 / F
+            rho1, rho2 = V[:, t] / F + (1 - k1) * rho1 - k2 * rho2, rho1 + rho2
+        else:
+            # `L = T` at a missing observation, so `rho <- T' rho`.
+            rho1, rho2 = rho1, rho1 + rho2
         level[:, t] = A1[:, t] + p11 * rho1 + p12 * rho2
         if t == T - 1:
             # `a2`, `P22` still hold the last period's predicted slope moments.
@@ -2121,6 +2440,7 @@ def _attach_recovered_level(
     X_iv: Optional[np.ndarray],
     random_seed: Optional[int],
     kind: str = TREND_LEVEL,
+    observed: Optional[np.ndarray] = None,
 ) -> None:
     """Write `trend` into `trace.posterior` for a marginalized fit.
 
@@ -2151,12 +2471,12 @@ def _attach_recovered_level(
             if "sigma_slope" in posterior
             else np.zeros_like(s2)
         )
-        level, slope_end = _sample_local_linear(y[None, :] - mu, s2, q2, o2, rng)
+        level, slope_end = _sample_local_linear(y[None, :] - mu, s2, q2, o2, rng, observed=observed)
         posterior["trend_slope_end"] = xr.DataArray(
             slope_end.reshape(n_chain, n_draw), dims=("chain", "draw"), coords=coords
         )
     else:
-        level = _ffbs_local_level(y[None, :] - mu, s2, o2, rng)
+        level = _ffbs_local_level(y[None, :] - mu, s2, o2, rng, observed=observed)
     posterior["trend"] = xr.DataArray(
         level.reshape(n_chain, n_draw, len(t)),
         dims=("chain", "draw", "trend_dim_0"),
@@ -2526,6 +2846,7 @@ def _prepare_series(
     parents: List[str],
     data: pd.DataFrame,
     target: str,
+    observed: Optional[np.ndarray] = None,
 ) -> Tuple[
     np.ndarray,
     Optional[np.ndarray],
@@ -2566,6 +2887,16 @@ def _prepare_series(
     nothing to learn, and fitting it as a root would be a different model
     from the one the author declared.
 
+    **Unobserved periods** (roadmap S21; `observed` from `_observation_mask`,
+    None meaning all observed) keep their row. Every normalization constant,
+    the constant-parent test and the median a dropped parent is "held at" are
+    computed over the observed periods only — the ones the likelihood reads —
+    and `y` and each column of `X` carry an exact `0.0` at an unobserved
+    period: a placeholder no likelihood term reads (the filter's gain is zero
+    there, the explicit latent's likelihood is indexed past it), present only
+    because a NaN would poison the arithmetic around it. It is never a value
+    anything reports.
+
     Returns (y, X, scale, y_mean, y_std, x_stds, dates, fitted, dropped):
     - `scale[i] = x_std_i / y_std` converts raw-unit coefficients into
       normalized space; X and scale are None when there is nothing to regress on.
@@ -2583,6 +2914,17 @@ def _prepare_series(
 
     lags = defn.lags
     max_lag = max(lags.values(), default=0)
+    if observed is None:
+        observed = np.ones(max(len(data) - max_lag, 0), dtype=bool)
+    observed = np.asarray(observed, dtype=bool)
+
+    def normalize(values: np.ndarray, name: str, level: Optional[float] = None):
+        # Over the observed periods, then placed back on the full spine.
+        z, mean, std = _normalize(pd.Series(values[observed], name=name), level=level)
+        full = np.zeros(len(values), dtype=float)
+        full[observed] = z
+        return full, mean, std
+
     # No length guard here: `fit_metric` enforces `MIN_FIT_PERIODS` once, on
     # the same count this function trims to (see `_enforce_fit_length`). A
     # second check here is what let the two paths drift apart in the first place.
@@ -2604,11 +2946,11 @@ def _prepare_series(
         # depended on whether its arithmetic happened to round.
         finite_target = target_vals[np.isfinite(target_vals)]
         level = float(np.abs(finite_target).max()) if finite_target.size else None
-        y, y_mean, y_std = _normalize(pd.Series(residual, name=f"{target}_residual"), level=level)
+        y, y_mean, y_std = normalize(residual, f"{target}_residual", level=level)
         return y, None, None, y_mean, y_std, None, all_dates[max_lag:], [], []
 
     y_series = data[target].iloc[max_lag:] if max_lag > 0 else data[target]
-    y, y_mean, y_std = _normalize(y_series)
+    y, y_mean, y_std = normalize(y_series.to_numpy(dtype=float), target)
     dates = all_dates[max_lag:] if max_lag > 0 else all_dates
 
     if not parents:
@@ -2620,7 +2962,8 @@ def _prepare_series(
         shifted = data[p].shift(lags.get(p, 0))
         if max_lag > 0:
             shifted = shifted.iloc[max_lag:]
-        if effectively_constant(shifted.values):
+        values = shifted.to_numpy(dtype=float)
+        if effectively_constant(values[observed]):
             # Judged on the column the model would see — lag-shifted and
             # trimmed to the fit window — not on the loaded series. A parent
             # that moves in the analysis window but not before it lands here
@@ -2632,11 +2975,11 @@ def _prepare_series(
             # column (grill 2026-10-05 H1: `std() == 0` passed a price held
             # at 4.99, whose std is 8.9e-16). The median names the level a
             # reader would recognize whichever period carries the rounding.
-            held_at = float(np.median(shifted.values))
+            held_at = float(np.median(values[observed]))
             reason = f"zero variance over fit window {window} (held at {held_at:g})"
             dropped.append({"parent": p, "reason": reason})
             continue
-        col, _, p_std = _normalize(shifted)
+        col, _, p_std = normalize(values, p)
         X_cols.append(col)
         x_stds.append(p_std)
         fitted.append(p)
@@ -3024,8 +3367,15 @@ def fit_metric(
 
     _validate_columns(data, [target] + parents)
 
+    # Roadmap S21: which periods have a value for this node's likelihood. An
+    # undefined period is a missing observation, fitted through rather than
+    # refused, imputed or dropped — see `_observation_mask` for the policy on
+    # the target and on a parent.
+    observed, unobserved_by = _observation_mask(defn, target, parents, data)
+    n_unobserved = int((~observed).sum())
+
     # The floor, enforced on every path — default, `fit_end`, and lagged alike
-    # — against the periods the fit will really train on.
+    # — against the periods the fit will really train on: the observed ones.
     _enforce_fit_length(
         target,
         grain,
@@ -3034,11 +3384,21 @@ def fit_metric(
         max_lag=max(defn.lags.values(), default=0),
         fit_end=fit_end,
         fit_start=fit_start,
+        n_unobserved=n_unobserved,
     )
 
     y, X, scale, y_mean, y_std, x_stds, dates, fitted_parents, dropped_parents = _prepare_series(
-        defn, parents, data, target
+        defn, parents, data, target, observed=observed
     )
+    _enforce_unobserved_share(target, grain, dates, observed, unobserved_by)
+    unobserved_record, unobserved_warnings = _unobserved_record(
+        target, grain, dates, observed, unobserved_by
+    )
+    # `None` when every period was observed, and every path below then runs
+    # exactly the computation it ran before S21. Otherwise the boolean mask
+    # the filter, the state sampler, the explicit latent's likelihood and the
+    # posterior predictive check all read.
+    mask = observed if n_unobserved else None
     # From here on `fitted_parents` is the parent axis: `parents` minus any
     # column `_prepare_series` dropped for zero variance (issue #113), in the
     # same order. The design matrix, the collinearity check, the `beta_{p}`
@@ -3065,10 +3425,13 @@ def fit_metric(
     # A negative binomial has zeros in its support, so the Gaussian's warning
     # does not apply to it; the posterior predictive check on `min` is what
     # speaks if the zeros are more than the count model generates.
+    # Over the observed periods: an undefined one is not a zero.
     likelihood_warnings = (
         []
         if defn.likelihood == "negative_binomial"
-        else _zero_inflation_warnings(data[target].to_numpy(dtype=float), target, grain)
+        else _zero_inflation_warnings(
+            data[target].to_numpy(dtype=float)[len(data) - len(y) :][observed], target, grain
+        )
     )
 
     # Seasonality periods are in grain steps; a period the data can't cover
@@ -3108,7 +3471,9 @@ def fit_metric(
     # and the check already knows how to say so. Correlation and VIF are
     # scale-free, so the 0/1 columns join the z-scored ones as they are.
     design_blocks = [b for b in (X, X_iv) if b is not None]
-    design = np.column_stack(design_blocks) if design_blocks else None
+    # Over the observed rows (S21): the placeholder zeros at an unobserved
+    # period are not regressor values and must not enter a correlation.
+    design = np.column_stack(design_blocks)[observed] if design_blocks else None
     design_names = list(fitted_parents) + [r["name"] for r in intervention_records]
     collinearity, collinearity_warnings = _collinearity_diagnostic(
         design, design_names, target, grain
@@ -3131,7 +3496,7 @@ def fit_metric(
         # trip through normalization turns an exact 0 into -8.9e-16, which is
         # outside a count's support. The lag trim drops leading rows only.
         y_raw = data[target].to_numpy(dtype=float)[len(data) - len(y) :]
-        _check_likelihood_support(likelihood, y_raw, target)
+        _check_likelihood_support(likelihood, y_raw[observed], target)
 
     # Roadmap S8: which trend this node carries. One function decides.
     kind = trend_kind(dag, target)
@@ -3176,37 +3541,46 @@ def fit_metric(
         if likelihood != "negative_binomial":
             sigma_obs = pm.HalfNormal("sigma_obs", 1.0)
         mean_fn = alpha + seasonal + regression + intervention
+        if not marginalized:
+            # Roadmap S21: the explicit latent keeps a level state at every
+            # period and its likelihood is restricted to the observed ones —
+            # `mu[obs]`, `y[obs]` — which is the model the masked filter
+            # integrates. The full-spine mean is indexed, never the spine.
+            obs_idx = np.flatnonzero(observed) if mask is not None else slice(None)
+            mu_obs = (mean_fn + trend)[obs_idx] if mask is not None else mean_fn + trend
         if marginalized:
             # No observed node: the likelihood of `y` with the level summed
             # out enters as a potential on the residual the level must explain.
             residual = pt.as_tensor(y) - mean_fn
             pm.Potential(
                 "level_marginal_loglik",
-                _kalman_local_linear_loglik(residual, sigma_trend, sigma_slope, sigma_obs)
+                _kalman_local_linear_loglik(
+                    residual, sigma_trend, sigma_slope, sigma_obs, observed=mask
+                )
                 if kind == TREND_LOCAL_LINEAR
-                else _kalman_local_level_loglik(residual, sigma_trend, sigma_obs),
+                else _kalman_local_level_loglik(residual, sigma_trend, sigma_obs, observed=mask),
             )
         elif likelihood == "gaussian":
-            pm.Normal("obs", mu=mean_fn + trend, sigma=sigma_obs, observed=y)
+            pm.Normal("obs", mu=mu_obs, sigma=sigma_obs, observed=y[obs_idx])
         elif likelihood == "mean_scaled_gaussian":
             # Same mean, same units; the sd grows with sqrt(mean).
-            mu_raw = y_mean + y_std * (mean_fn + trend)
+            mu_raw = y_mean + y_std * mu_obs
             pm.Normal(
                 "obs",
-                mu=mean_fn + trend,
+                mu=mu_obs,
                 sigma=_mean_scaled_sigma(sigma_obs, mu_raw, y_mean, pt),
-                observed=y,
+                observed=y[obs_idx],
             )
         else:
             # Counts live on the raw scale; the mean is the same additive mean
             # mapped back to it (identity link, see the S20 block above).
-            mu_raw = y_mean + y_std * (mean_fn + trend)
+            mu_raw = y_mean + y_std * mu_obs
             nb_overdispersion = pm.HalfNormal("nb_overdispersion", 1.0)
             pm.NegativeBinomial(
                 "obs",
                 mu=_positive_mean(mu_raw, y_mean, pt),
                 alpha=_nb_alpha(nb_overdispersion),
-                observed=np.rint(y_raw).astype("int64"),
+                observed=np.rint(y_raw[obs_idx]).astype("int64"),
             )
         # What NUTS actually samples — the set R-hat and ESS are computed over
         # (roadmap S25 §2.3 item 4). Read before `trend` is attached, and by
@@ -3260,7 +3634,7 @@ def fit_metric(
             )
             diagnostics = _nuts_diagnostics(trace, draws, chains, var_names=sampled)
             if marginalized:
-                _attach_recovered_level(trace, y, X, defn, t, X_iv, random_seed, kind)
+                _attach_recovered_level(trace, y, X, defn, t, X_iv, random_seed, kind, mask)
 
         # Roadmap S3, inside the model context because that is the only place
         # `sample_posterior_predictive` can run — and computed here for every
@@ -3278,10 +3652,14 @@ def fit_metric(
             likelihood=likelihood,
             y_mean=y_mean,
             y_std=y_std,
+            observed=mask,
         )
 
+    # Roadmap S21: the replicates and the mean come back over the observed
+    # periods only, and the check compares them with the observed values —
+    # an unobserved period has no data for a model to reproduce.
     ppc, ppc_warnings = (
-        _ppc_diagnostic(y, y_rep, mu_draws, target, grain)
+        _ppc_diagnostic(y[observed], y_rep, mu_draws, target, grain)
         if ppc_reason is None
         else _ppc_unavailable(target, ppc_reason)
     )
@@ -3293,7 +3671,16 @@ def fit_metric(
     # and the absent band is `None` with `ppc_status: "unavailable"` beside it
     # saying why — an unchecked model, never an empty chart (rule 3).
     ppc_band = (
-        _ppc_band(y, y_rep, dates, y_mean, y_std, bool(defn.formula and parents), target)
+        _ppc_band(
+            y,
+            y_rep,
+            dates,
+            y_mean,
+            y_std,
+            bool(defn.formula and parents),
+            target,
+            observed=mask,
+        )
         if ppc_reason is None
         else {"reason": ppc_reason}
     )
@@ -3304,6 +3691,19 @@ def fit_metric(
         diagnostics["seasonality_warnings"] = seasonality_warnings
     if likelihood_warnings:
         diagnostics["likelihood_warnings"] = likelihood_warnings
+    # Roadmap S21. The observed-period count rides on every fit, so "fitted
+    # on all of its periods" is a statement the payload makes rather than one
+    # the reader infers from a missing key. The block and its sentence ride
+    # only when something was unobserved. Neither moves `fit_quality`: a fit
+    # through missing periods is a correct fit that is honestly less sure
+    # where the series is dark — the reason collinearity leaves the gate
+    # alone — and its intervals already say so. What the reader needs is the
+    # count, because a fit on 60 of 100 periods is not a fit on 100.
+    diagnostics["n_periods"] = int(len(y))
+    diagnostics["n_observed"] = int(observed.sum())
+    if unobserved_record is not None:
+        diagnostics["unobserved"] = unobserved_record
+        diagnostics["unobserved_warnings"] = unobserved_warnings
     if likelihood != "gaussian":
         # Roadmap S20. Only on a node that declared one, so a Gaussian fit's
         # diagnostics are what they were. `level` says which of the two
@@ -3429,4 +3829,5 @@ def fit_metric(
         fit_start=fit_start,
         trend_kind=kind,
         likelihood=likelihood,
+        observed=observed,
     )

@@ -39,6 +39,27 @@ its notes never listed it at all.)
   for a series that is zero in half or more of its periods. A declared
   likelihood keeps the explicit latent level, so it fits several times slower.
 
+### Changed
+
+- **A node with undefined periods is fitted through them instead of
+  refused** (roadmap S21). A rate whose denominator is zero in some weeks
+  used to report `fit_failed` and lose its whole posterior. Now the period
+  is a missing observation: nothing is imputed, no row is dropped, the
+  model carries its level through and its intervals widen there. A child
+  whose parent is undefined at a period skips that period too. The floor of
+  10 periods now counts *observed* periods. A fit more than half undefined
+  is still refused, with a coarser grain as the remedy. An infinite value is
+  refused by name rather than treated as undefined.
+- **Every fit says how many periods it observed.** `diagnostics` gains
+  `n_periods` and `n_observed`, and `unobserved` / `unobserved_warnings`
+  when any period was skipped. Every `fit_window` (RCA nodes,
+  `GET /metrics/{name}`, MCP `explain_metric`) gains `n_observed` and
+  `unobserved`, RCA nodes gain `unobserved_warnings`, and MCP's
+  `compact_rca` gains `fit_observed_periods` when it differs from
+  `fit_periods`. The `/metrics/{name}/ppc` band gains `n_observed` and
+  `unobserved`, and is `null` at each unobserved period. Additive: no field
+  changed meaning. `fit_quality` is unaffected.
+
 ## [0.3.1] — 2026-11-19
 
 A **patch** release for one correctness defect (roadmap C65). Nothing in the

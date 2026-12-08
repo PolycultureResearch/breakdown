@@ -43,6 +43,7 @@ from breakdown.engine.model import (
     NUTS_TUNE,
     cached_fit_is_usable,
     fit_metric,
+    fit_window_record,
     summarize_trace,
     warm_inference_imports,
 )
@@ -1996,11 +1997,9 @@ async def get_metric(name: str, request: Request):
         # fit on 60 of the loaded 100 periods is not a fit on 100, and the
         # Metric tab was left to infer the window from `time_series`, which
         # covers the node's whole range.
-        fit_window = {
-            "start": str(fit.dates[0].date()),
-            "end": str(fit.dates[-1].date()),
-            "n_periods": int(len(fit.dates)),
-        }
+        # Roadmap S21 adds how many of those periods had a value
+        # (`n_observed`) and which did not (`unobserved`).
+        fit_window = fit_window_record(fit)
 
     return {
         # Redacted on the same terms as `/dag` (grill 2026-10-05 H6).

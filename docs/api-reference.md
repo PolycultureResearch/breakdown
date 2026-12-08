@@ -27,7 +27,7 @@ about the whole process rather than one tree.
 | `GET` | `/meta` | Metric names, data window, provider type, mode (`fitted` \| `cold_start`), per-metric `grains`/`kinds`/`data_through`/`data_from`, fitted models, per-metric `earliest_available` history discovery, and `short_series` — which metrics stop before their grain's reach and by how much, if any (UI bootstrap) |
 | `GET` | `/dag` | Full metric DAG (nodes + edges), each node carrying its whole definition. `sql` and `bind` come back `null` to a caller that presents no token when one is configured. See [Authentication](deploying.md#authentication) |
 | `GET` | `/series` | Every metric's series at its native grain, `{name: {grain, dates, values}}`. One call hydrates the UI's node cards. Mixed-grain trees have no shared date axis, so dates are per metric |
-| `GET` | `/metrics/{name}` | Metric definition (its `sql` and `bind` `null` on the same terms as `GET /dag`), time series, posterior summary and fit diagnostics — plus top-level `inference_method` and `fit_end` for the fit those describe (`null` when nothing is fitted), so a reader never infers the sampler from the presence of a k̂ (roadmap C35), and `fitted_parents` / `dropped_parents` — the parent axis the summary's `beta_raw[i]` rows follow, and the parents the fit left out for zero variance (#113; both `null` when nothing is fitted) — and `interventions` / `dropped_interventions`, the declared interventions the fit sized (the axis of `beta_intervention_raw[i]`) and the ones it could not (roadmap S24) |
+| `GET` | `/metrics/{name}` | Metric definition (its `sql` and `bind` `null` on the same terms as `GET /dag`), time series, posterior summary and fit diagnostics — plus top-level `inference_method` and `fit_end` for the fit those describe (`null` when nothing is fitted), so a reader never infers the sampler from the presence of a k̂ (roadmap C35), and `fitted_parents` / `dropped_parents` — the parent axis the summary's `beta_raw[i]` rows follow, and the parents the fit left out for zero variance (#113; both `null` when nothing is fitted) — and `interventions` / `dropped_interventions`, the declared interventions the fit sized (the axis of `beta_intervention_raw[i]`) and the ones it could not (roadmap S24) — and `fit_window`, `{start, end, n_periods, n_observed, unobserved}`, the periods the fit trained on and how many of them had a value (roadmap S21; `null` when nothing is fitted) |
 | `GET` | `/metrics/{name}/query` | The query behind a metric's numbers, when the provider knows it. Optional `dimension` for the sliced form |
 | `GET` | `/metrics/{name}/ppc` | The observed-vs-replicated series behind this node's posterior predictive verdict — the arrays the Metric tab plots |
 | `POST` | `/analyze/{name}` | Run Bayesian sampling for a metric. A refusal from the fit (too little history, a `fit_end` before the data, a sampler that failed) is a 422 carrying the reason, as on `/rca` and `/simulate` |
@@ -225,6 +225,8 @@ generates. No parameters. Answers about the same fit
     "outside": [12, 47, "..."],
     "n_draws": 500,
     "n_periods": 790,
+    "n_observed": 790,
+    "unobserved": [],
     "fitted_quantity": "metric",
     "reason": null
   },
@@ -241,6 +243,13 @@ generates. No parameters. Answers about the same fit
   before the analysis window; `observed` travels with the band rather than
   being joined client-side against `/metrics/{name}`'s `time_series`, which
   covers the loaded window instead.
+- On a fit that ran through undefined periods (roadmap S21), `observed` and
+  every `replicated` array are `null` at each unobserved period. The arrays
+  still span the calendar, so `dates` lines up. `unobserved` lists those
+  periods by index, and `n_observed` counts the rest. The check compared
+  nothing at an unobserved period, and the chart draws a gap there. Both
+  fields are present on every band: `unobserved: []` and
+  `n_observed == n_periods` on a fully observed fit.
 - `outside` indexes the periods where `observed` falls outside `lo95`/`hi95`.
   It carries no threshold and no status of its own — about 5% of periods fall
   outside a 95% band when the model is right, so the count is a description of
@@ -330,6 +339,21 @@ shortcut a Gaussian fit uses for its trend, so the trend was sampled period by
 period and the fit took longer. Both keys are absent on a metric that declares
 none. A `negative_binomial` fit's `summary` has `nb_overdispersion` where a
 Gaussian's has `sigma_obs`.
+
+Every fit reports **`n_periods`** (the fitted calendar periods) and
+**`n_observed`** (how many of them had a value the likelihood conditioned on),
+equal on a fully observed fit. A period is unobserved when the metric is
+undefined there (a rate whose denominator was zero), when a parent it
+regresses on is undefined there at its lag, or, on a formula node, when the
+residual is not finite. The fit runs through such periods rather than refusing
+(roadmap S21). When any period was unobserved the fit also reports
+**`unobserved`**, which is `{n_unobserved, share, by_series, dates,
+dates_truncated}`. `by_series` maps each series to how many periods its gap
+cost, with `<formula>` for a non-finite residual. `dates` holds the first 20.
+It also reports **`unobserved_warnings`**, one sentence. None of these move
+`fit_quality`. A fit more than half unobserved, or with fewer than 10 observed
+periods, is refused with a 422 naming the counts. See
+[`docs/model.md`](model.md#fitting-through-undefined-periods).
 
 Whichever sampler ran, a fit with two or more parents also reports
 **`collinearity_status`** — `ok`, `moderate`, `high` or `unavailable` — plus
@@ -509,6 +533,8 @@ A fitted node whose fit left a parent out carries **`dropped_parents`**, a list 
 
 A fitted node that declares `interventions:` carries **`interventions`** (roadmap S24): one entry per intervention the fit sized, `{name, date, kind, until, learn_from, window_delta, estimate, share_of_gap, ci_95, ci_status, prob_same_direction}`. `window_delta` is the fraction of analysis-window periods the intervention was on minus the fraction of reference-window periods; `estimate` is the fitted step size times that, so a step entirely before both windows reports `estimate: 0` with `ci_95: null` and `ci_status: "indicator_unchanged"` — zero by construction, not measured, and still the thing that fixed the fit. `ci_status` is otherwise `ok`, `degenerate` when the posterior of the step size has no spread to make an interval from (the interval is withheld and the estimate stands), or `nonfinite_posterior` with the estimate withheld. The term enters `unexplained = gap − Σ contributions − trend − seasonal − Σ interventions`; it is **not** in `ranked_causes` (an intervention has no subtree to drill into) and **not** in `components`. A `learn_from: window` entry additionally carries **`claim`** — the estimate is the shift coincident with its date, whatever caused it — and the node's `fit_window` carries **`extended_for`**, the interventions whose declaration pushed this node's fit through the analysis window (an empty list otherwise). **`dropped_interventions`** lists any the fit could not size, in the `dropped_parents` shape, with a reason naming the window and where the effect went; `null` when nothing was declared or dropped. A source node that declares an intervention is fitted for it and reports `attribution_method: "posterior"` with an empty `contributions` list.
 
+A fitted node carries **`fit_window`**: `{start, end, n_periods, n_observed, unobserved, extended_for}`. These are the periods its model trained on. They are all loaded whole periods before the analysis window, never the reference window. `n_observed` is how many of them had a value. It is less than `n_periods` when the fit ran through undefined periods (roadmap S21), and then `unobserved` is the block described under [`POST /analyze/{name}`](#post-analyzename) (`null` otherwise) and the node carries **`unobserved_warnings`**, one sentence naming the periods and whose gap they were. Quote `n_observed`, not `n_periods`, as the evidence behind the node's coefficients. `GET /metrics/{name}` carries the same `fit_window` without `extended_for`.
+
 Grain support adds two per-node fields: `grain` (the grain the node was analyzed at) and `effective_windows` (the whole periods the requested windows snapped to at that grain). Gaps are mean-per-period at each node's own grain, so in mixed-grain trees compare nodes via `share_of_gap` and `ranked_causes` scores, not raw gaps.
 
 ### Per-node `status` — one bad node does not end the analysis
@@ -523,7 +549,7 @@ skipped node has the same shape as an attributed one.
 |---|---|
 | `ok` | Attributed normally. |
 | `window_shorter_than_grain` | Your windows hold no whole period at this node's grain, e.g. a 3-day window on a monthly node. `status_reason` names the grain and the windows. Nothing is wrong with the data; widen the window, or accept that this node can't speak to a change this short. When the **target** itself has no whole period, the request is a 422 before any fitting, because with no measured movement on the target there is nothing to attribute anywhere. The error names the grain and the most recent whole period the data holds. Through a parser-built tree that is the only way this case can arise (the target is always the coarsest node in its own scope), so on a served tree you will meet the 422, not the status. |
-| `fit_failed` | The node's own model could not be fitted: its own series has no variance across the fit window, or *every* one of its parents is constant there (the reason names them), or a period inside the window is undefined, or the sampler itself failed (a model that would not initialize, or a chain that died in a multi-process run — `status_reason` carries the sampler's message). A single constant parent no longer causes this (#113) — it is dropped from the fit and named on the node's `dropped_parents`, and the attribution runs on the parents that varied. |
+| `fit_failed` | The node's own model could not be fitted: its own series has no variance across the fit window, or *every* one of its parents is constant there (the reason names them), or more than half its fit window is undefined or fewer than 10 periods are observed (a few undefined periods are fitted through, roadmap S21), or the sampler itself failed (a model that would not initialize, or a chain that died in a multi-process run — `status_reason` carries the sampler's message). A single constant parent no longer causes this (#113) — it is dropped from the fit and named on the node's `dropped_parents`, and the attribution runs on the parents that varied. |
 | `attribution_failed` | A formula node whose exact decomposition is not a finite number over these windows, in practice a zero denominator somewhere in the window — or, since roadmap C29, a probabilistic node whose parent series holds a non-finite value inside a window (an undefined rate period the fit never saw). The node's own `baseline`, `actual` and `gap` are read off the data where readable, and the split across parents is withheld with the reason. |
 | `reference_before_fit_window` | The reference window starts before the first period this node's own model is fitted on: the node declares a `fit_start` later than the reference start (a lagged node's first fitted period is `fit_start` plus its longest lag). Its trend and seasonal terms have no fitted state there, so the split is withheld; `baseline`, `actual` and `gap` are read off the data and stand. The node is never fitted, and the rest of the tree answers. `status_reason` names the declaration and the earliest reference start that works. When the **target** is the node in question, the request is a 422 carrying the same sentence, before any fit. The default reference window never triggers this — it is floored at every node's first fitted period — so you meet it only with reference dates you chose. |
 | `frame_unavailable` | The node's series and its parents' share no whole period at its grain over the loaded window (e.g. a monthly node whose daily parent covers no whole month), so nothing could be measured at all — `baseline`/`actual`/`gap` are `null`, not zero (roadmap C38; this was an unhandled 500). When the **target** itself has no aligned frame, the request is a 422 carrying the same diagnostic. |

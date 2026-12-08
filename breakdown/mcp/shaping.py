@@ -283,6 +283,20 @@ def rca_how_to_read(result: Dict[str, Any]) -> str:
                 f"`{d['parent']}` as having had no effect, and if it moved between "
                 "the windows that movement is in `unexplained`."
             )
+        # Roadmap S21, appended only on a node it applies to for the same
+        # token-ceiling reason: a fit through undefined periods is a fit on
+        # fewer observations than its window has periods.
+        fw = node.get("fit_window") or {}
+        n_obs, n_all = fw.get("n_observed"), fw.get("n_periods")
+        if isinstance(n_obs, int) and isinstance(n_all, int) and n_obs < n_all:
+            lines.append(
+                f"- `{name}` was fitted on {n_obs} observed of {n_all} periods "
+                f"(`fit_observed_periods`): the rest are undefined — a rate whose denominator "
+                "was zero, or a parent with no value there — and were neither imputed nor "
+                "dropped; the model carried its level through them, so its intervals already "
+                "include the gap. Quote the observed count, not the window length, as the "
+                "evidence behind its coefficients; `unobserved_warnings` names the periods."
+            )
     if not lines:
         return RCA_HOW_TO_READ
     return RCA_HOW_TO_READ + "\n" + "\n".join(lines)
@@ -463,6 +477,17 @@ def compact_rca(result: Dict[str, Any]) -> Dict[str, Any]:
             # fit_window start/end are dropped for token economy; n_periods is
             # the decision-relevant number.
             "fit_periods": (node.get("fit_window") or {}).get("n_periods"),
+            # Roadmap S21: how many of `fit_periods` had a value. Carried only
+            # when it differs — a fit through undefined periods — because an
+            # equal pair is a fact the agent can assume from its absence and
+            # `how_to_read` says so; the sentence naming the periods and whose
+            # they were rides whole, like the likelihood warnings below.
+            "fit_observed_periods": (
+                fw.get("n_observed")
+                if (fw := node.get("fit_window") or {}).get("n_observed") != fw.get("n_periods")
+                else None
+            ),
+            "unobserved_warnings": node.get("unobserved_warnings"),
             "seasonality_warnings": node.get("seasonality_warnings"),
             # Carried whole rather than summarized in RCA_HOW_TO_READ: each
             # warning string is self-contained ("...read its intervals and

@@ -78,6 +78,14 @@ direction survive moving the reference window to a neighbouring block — with
 its `alternatives` intact, because a verdict of `unstable` without the block
 that changed the answer leaves the agent nothing to say about *what* changed;
 `how_to_read` adds that `gap_range` is a sensitivity band, never an interval.
+A node fitted *through* undefined periods (roadmap S21: a rate whose
+denominator was zero in some weeks, or a parent with no value there) arrives
+with `fit_observed_periods` beside `fit_periods` and its
+`unobserved_warnings`. `fit_observed_periods` is present only when the two
+differ. `how_to_read` gains one line per such node telling the agent to quote
+the observed count, not the window length, as the evidence behind the node's
+coefficients. `explain_metric` carries the fit's `fit_window` (with
+`n_observed`) and the same warning.
 Its `compared` list says what the verdict is about: `["gap_sign"]` alone means
 the published run ranked no cause, so a `stable` there speaks for the gap's
 direction and must not be narrated as a top cause surviving.

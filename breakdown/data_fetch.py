@@ -404,8 +404,8 @@ def _align_to_spine(
             "UNDEFINED (%s); %s. A rate is not gap-filled — filling 0 would "
             "assert the average was zero and forward-filling would assert the "
             "previous period's rate applied. These periods carry no value, are "
-            "excluded from every window aggregate, and make the metric unfittable "
-            "over any window containing them.",
+            "excluded from every window aggregate, and are fitted through as "
+            "missing observations (roadmap S21) rather than imputed.",
             metric_name,
             len(interior),
             grain,
