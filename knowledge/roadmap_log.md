@@ -1283,3 +1283,90 @@ still valid inside it) is S14, S16 and S5, all still open.
 *Found with it.* `dbt_manifest.Measure` did not model the classic spec's `non_additive_dimension` (only the new spec's copy on `metric_aggregation_params`), so the bridge bound a classic-spec balance measure as a plain `sum`. It is now modelled, and skipped by the bridge for the reason the new-spec copy already was.
 
 *Not built.* `agg: last` — a per-period last-snapshot window in the generated SQL — which would make the refusal's job a third remedy. Verifying a declared `time_grain` against the data (one distinct date per period per `grain_key`) belongs in `doctor`, and dbt Cloud's metadata API exposes each metric's measure aggregation, which would make `cloud` exact.
+
+
+## S26
+
+**Status:** ✅ shipped 2026-11-30 (branch `feat/s26-accumulation`, on top of
+S21's unmerged PR #156, which lets an exit rate be undefined where the stock
+opened empty).
+
+**Accumulation identities** — design phases 1 and 2 of
+[`time_and_correlated_causes_design.md`](time_and_correlated_causes_design.md)
+(§3.1–3.4, §3.8). Devon's decisions of 2026-11-30 are recorded in that
+document's §9.
+
+*What landed.* `accumulates:` on a `kind: stock` with a `source`, in two
+forms: Form F, `{inflows, outflows}`, `S[t] = S[t-1] + Σ in − Σ out`; and Form
+R, `{inflows, exit_rate, outflows?}`, `S[t] = S[t-1](1 − h[t]) + Σ in`. The
+parser sets the stock's parents from the block (inflows, then outflows or the
+exit rate) and refuses every regression declaration on it. For Form R it adds
+the exit rate as a node of the declared name: `kind: rate`, denominator the
+stock one period back (`GrainedData.denominator_lag_of`), no parents, a name
+collision refused. The loader derives it from the declared outflows
+(`Σ out / S[t-1]`) or, without them, implies it from the stock
+(`(S[t-1] + Σ in − S[t]) / S[t-1]`), and checks the identity over the whole
+window: residual over gross flow above 1% on average, or above 5% in any
+one period (`IDENTITY_BREAK`, added after the average alone missed
+Meridian's one-week sync gap at 0.3%), warns with the worst periods, an
+implied exit rate outside `[0, 1]` warns, and a `count_distinct` stock (which
+C66 accepts) is named as not period-end. RCA replays the identity from the
+level before the reference window: momentum (every path at its reference
+value) is `components.momentum`, each path an exact Shapley player
+(`contributions[].path`), `unexplained = gap − replayed gap`, measured or (an
+implied exit rate) definitional, intervals from block-resampling the reference
+periods. What-if propagates a Form R stock to `Σ in / h` with `steady_state`
+and a `time_to_equilibrium` warning, and refuses a scenario through a Form F
+stock. `POST /analyze` fits the identity's residual as a fetched formula's.
+API, MCP (with `how_to_read` lines that fire only on the fields) and both UI
+surfaces carry it; the UI was opened on a served Form R and Form F tree and
+looked at (rule 5).
+
+*The ranking change, found with it.* The fake_companies phase-0 runs (the
+coordinator, 2026-11-30) showed that a node's `ranked_causes` score includes
+everything its parents explain, so an ancestor can never outscore its child: an
+implied-cycle-time parent of `open_deals` made the largest contribution with an
+interval clear of zero, and `open_deals` still ranked first every time. Under
+Form R that would put the stock above the exit rate that moved it. An
+accumulating stock is now scored on what its paths leave to it (its score times
+`1 − Σ` its paths' hop weights): the momentum and the residual. Narrow on
+purpose; the same double count exists for every intermediate node, and S12 is
+where that belongs.
+
+*Measured,* on the seeded weekly worlds of `tests/synthetic.py` (design
+Appendix A.1's two-class pipeline, 50 arrivals a week, reference weeks 32–39,
+analysis 40–45):
+
+| World | Form | Gap | Momentum | Inflow | Exit rate / outflow | Unexplained | Top ranked |
+|---|---|---|---|---|---|---|---|
+| Stall (exits ÷ 1.6) | R, implied | +42.9 | −0.56 [−1.24, −0.02] | −0.69 [−2.12, 1.09] | +44.2 [43.1, 45.1] | 0 (definitional) | exit rate 0.95 |
+| Stall | R, outflows | +42.9 | −0.56 | −0.69 | +44.2 | ~1e-14 (measured) | exit rate |
+| Stall | F | +42.9 | −4.04 [−9.18, 0.34] | −0.75 [−9.51, 9.96] | +47.7 [42.1, 52.6] | ~1e-14 | `closed_deals` 0.89 |
+| Surge (arrivals × 1.4) | R, implied | +25.6 | −0.56 | +40.6 [39.8, 41.7] | −14.5 [−14.8, −14.2] | 0 | inflow 0.46 |
+| Surge | F | +25.6 | −4.04 | +69.2 | −39.6 | ~0 | tie at the hop-weight cap |
+| Write-off of 40 in week 40 | F | −28.2 | −4.04 | −0.75 | +16.6 | −40.0 (measured) | `closed_deals` |
+
+With a formula child (`pipeline_value = open_deals × deal_size`) as the target,
+the stall ranks the exit rate 0.95 and `open_deals` 0.03. The Form R
+equilibrium moves 151 → 237 while the e-folding time goes 2.5 → 4.2 weeks; a
+20% cut in the exit rate moves the steady state 152 → 191, 95% of the way in
+about 10 weeks. Two readings worth carrying: Form F credits the outflow that
+only reacted to a bigger stock (the surge row), and the aggregate exit rate
+moves with composition (it *rose* in the surge, because fresh arrivals are
+more of the fast kind).
+
+*Deviations from the design.* The accrual curve (actual path minus baseline
+path, per period) was not shipped: it is a per-period series on a per-node
+payload, which `test_no_per_node_payload_carries_a_series` forbids (roadmap
+S10's placement rule), and it belongs behind its own route; the replay that
+would produce it is in `rca._replay_gap`'s loop. The residual is *measured*
+on the payload in window-over-window mode and *fitted* only on request
+(`POST /analyze`); innovation mode, which is what reads the fitted residual,
+is phase 4. The exit rate's parents (a regression of the exit rate on
+something) are refused for now. The decomposition lives in `engine/rca.py`
+rather than a new `engine/accumulation.py`, because a new module needs a line
+in `AGENTS.md`'s repository map, which this change did not edit.
+
+*Not built.* Onset (phase 5), cause groups and the Owen value (phase 6),
+distributed lags, `interpretation`, `diagnostic_of`, and the Meridian Form R
+rebuild in fake_companies, which is a separate step.

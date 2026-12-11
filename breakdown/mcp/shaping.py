@@ -224,12 +224,24 @@ COLD_START_HOW_TO_READ = (
 )
 
 
-def whatif_how_to_read(mode: str) -> str:
+def whatif_how_to_read(mode: str, result: Optional[Dict[str, Any]] = None) -> str:
     """The what-if how_to_read block; cold-start results gain the caveat
-    block that reframes every number as a stated belief."""
+    block that reframes every number as a stated belief, and a result that
+    moved an accumulating stock (roadmap S26) gains one line per such stock,
+    only when its `steady_state` is on the payload."""
+    guide = WHATIF_HOW_TO_READ
     if mode == "cold_start":
-        return WHATIF_HOW_TO_READ + "\n" + COLD_START_HOW_TO_READ
-    return WHATIF_HOW_TO_READ
+        guide += "\n" + COLD_START_HOW_TO_READ
+    lines = [
+        f"- `{name}` accumulates its flows: its simulated value is the steady state "
+        "Σ inflow / exit rate (Little's law), not where it will be next period. Quote "
+        "`steady_state.simulated.periods_to_95pct` (in `steady_state.grain`s) beside "
+        "the delta: a stock that takes years to arrive describes a business nobody "
+        "will see this year."
+        for name, node in ((result or {}).get("nodes") or {}).items()
+        if node.get("steady_state")
+    ]
+    return guide + ("\n" + "\n".join(lines) if lines else "")
 
 
 def rca_how_to_read(result: Dict[str, Any]) -> str:
@@ -272,6 +284,25 @@ def rca_how_to_read(result: Dict[str, Any]) -> str:
                 f"- The declared intervention `{d['intervention']}` ({d['date']}) on "
                 f"`{name}` was **not fitted**: {d['reason']} Do not narrate it as having "
                 "had no effect."
+            )
+        # Roadmap S26: on an accumulating stock only.
+        acc = node.get("accumulation")
+        if acc:
+            lines.append(
+                f"- `{name}` is an identity of its flows (`accumulation.form: "
+                f"{acc.get('form')}`). Its `components.momentum` is what it would have "
+                "done with every flow held at its reference value: nobody's fault, "
+                "never a cause. Explain its departure through its contributions (each "
+                "`path` is an inflow, an outflow or the exit rate), and narrate "
+                "`unexplained` only as change outside the declared flows (a write-off, "
+                "a migration, a data fault)"
+                + (
+                    "; here it is zero by construction, because the exit rate was "
+                    "implied from the stock, so any such change is inside the exit "
+                    "rate's contribution."
+                    if acc.get("exit_rate_source") == "implied"
+                    else "."
+                )
             )
         for d in node.get("dropped_parents") or []:
             lines.append(
@@ -519,6 +550,14 @@ def compact_rca(result: Dict[str, Any]) -> Dict[str, Any]:
                 else None
             ),
             "dropped_interventions": node.get("dropped_interventions"),
+            # Roadmap S26: what an accumulating stock's decomposition replayed,
+            # minus the per-path baselines (the reference values each path was
+            # held at), which are arithmetic inputs an agent never narrates.
+            "accumulation": (
+                {k: v for k, v in node["accumulation"].items() if k != "baselines"}
+                if node.get("accumulation")
+                else None
+            ),
             # Which `learn_from: window` interventions pushed this node's fit
             # through the analysis window — the one fact about `fit_window`
             # that changes how its β should be read.
@@ -575,6 +614,8 @@ def compact_rca(result: Dict[str, Any]) -> Dict[str, Any]:
                             "lag",
                             "parent_windows",
                             "prob_same_direction_censored",
+                            # Roadmap S26: the role of a path in an accumulation.
+                            "path",
                         )
                         if c.get(k) is not None
                     },
@@ -726,6 +767,10 @@ def compact_scenario(result: Dict[str, Any]) -> Dict[str, Any]:
         for k in ("window_aggregate", "window_aggregate_reason"):
             if node.get(k) is not None:
                 nodes[name][k] = node[k]
+        # Roadmap S26: a stock's equilibria and how long it takes to reach the
+        # new one, which the delta alone cannot say.
+        if node.get("steady_state") is not None:
+            nodes[name]["steady_state"] = node["steady_state"]
     return {
         "mode": result["mode"],
         "baseline_window": result["baseline_window"],

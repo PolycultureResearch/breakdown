@@ -185,6 +185,7 @@ const CI_STATUS_NOTE = {
    produced — the sort of claim that must never be a fallback branch. */
 const ATTRIBUTION_LABEL = {
   shapley: "Shapley (exact)",
+  accumulation: "accumulation identity (exact replay)",
   posterior: "posterior",
   slice_sum: "slice sum",
   slice_blend: "slice blend",
@@ -794,6 +795,21 @@ function ppcBlockHtml(name, node) {
    Returns `null` when there is no `unexplained` to show at all. */
 function unexplainedRow(node) {
   if (node.unexplained == null) return null;
+  const acc = node.accumulation;
+  if (node.unexplained_status === "definitional" && acc && acc.exit_rate_source === "implied") {
+    // Roadmap S26: not a derived node. The stock is measured; it is its exit
+    // rate that was derived to close the identity, so the residual is there.
+    return {
+      label: "unexplained — none by definition (implied exit rate)",
+      title:
+        `The exit rate '${acc.exit_rate}' is implied from this stock and its inflows, ` +
+        "so the identity closes by construction and the stock has no residual of its " +
+        "own. Anything that moved it outside the declared inflows (a write-off, a " +
+        "migration, a data fault) is inside the exit rate's contribution, not here. " +
+        "Declare `outflows` to keep a measured residual.",
+      definitional: true,
+    };
+  }
   if (node.unexplained_status === "definitional") {
     return {
       label: "unexplained — none by definition",
@@ -869,10 +885,10 @@ function componentRowsHtml(node, nCols, shareOf, ciCell) {
   // and this function dropped the row to compensate. C4 fixed it at the
   // source: a term the node does not declare is simply not a key. Absence is
   // the only signal now, which is why the filter is just `comps[k]`.
-  return ["trend", "seasonal"]
+  return ["trend", "seasonal", "momentum"]
     .filter((k) => comps[k])
     .map(
-      (k) => `<tr class="dim"><td>${k}</td>
+      (k) => `<tr class="dim"><td${COMPONENT_WHY[k] ? ` title="${esc(COMPONENT_WHY[k])}"` : ""}>${COMPONENT_LABEL[k] || k}</td>
         <td class="num">${fmt(comps[k].estimate)}</td>
         <td class="num">${shareOf(comps[k].estimate, node.gap)}</td>
         <td class="num">${ciCell(comps[k].ci_95)}</td>
@@ -1243,7 +1259,7 @@ function windowsHeadlineHtml(res) {
    roadmap S12; this is only the disclosure, not the fix.) */
 const RCA_CAVEATS = [
   "Ranked causes are a triage order, not evidence: the score walks the tree multiplying each edge's share of its child's gap. Read it as where to look next, and read the attribution tables for what was actually measured.",
-  "Changes are window-mean differences at each node's grain. Formula edges are exact Shapley attributions; probabilistic edges multiply a fitted posterior by the parent's window delta, so they are fitted associations, not experiments.",
+  "Changes are window-mean differences at each node's grain. Formula edges are exact Shapley attributions; probabilistic edges multiply a fitted posterior by the parent's window delta, so they are fitted associations, not experiments. An accumulating stock's edges are its own identity replayed from its level before the reference window: each flow (or exit rate) is an exact Shapley value over the replays, and the momentum it carried in is a component, never a cause.",
   "Intervals are 95% credible intervals combining the coefficient posterior with a moving-block bootstrap of the window rows — except on a declared intervention's row, where the interval is the coefficient's posterior alone: the dates it was on are facts, not samples, so there is nothing to resample. Where an interval is withheld the table says so; the point estimates are unaffected.",
 ];
 
@@ -1847,4 +1863,147 @@ function referenceSensitivityHtml(res, cls) {
     ? `<br><span class="sens-details">${n.details.map((d) => esc(d)).join("<br>")}</span>`
     : "";
   return `<p class="${klass} sens-${n.known ? esc(n.status) : "unknown"}">${mark} <strong>${esc(n.label)}.</strong> ${esc(n.summary)}${n.range ? ` ${esc(n.range)}` : ""}${details}</p>`;
+}
+
+
+/* ---------- an accumulating stock (roadmap S26) ----------
+   A stock that declares `accumulates:` is decomposed by replaying its own
+   identity from its level just before the reference window. Three kinds of
+   row, and the reader has to be able to tell them apart:
+
+   - each **path** (an inflow, an outflow, or the exit rate) is a parent row
+     with its role beside the name, an exact Shapley value over the replays;
+   - **momentum** is a component row, like trend: what the stock would have
+     done with every path held at its reference value. Nobody's fault, never
+     ranked. A stock still filling up after an earlier change has momentum
+     with nothing having changed in the window;
+   - **unexplained** is what the stock did outside its declared flows, or none
+     by construction when the exit rate is implied.
+
+   One vocabulary for the live table, the export and the metric tab. */
+const COMPONENT_LABEL = { momentum: "momentum (carried in)" };
+const COMPONENT_WHY = {
+  momentum:
+    "What this stock would have done anyway: its identity replayed from its level " +
+    "just before the reference window with every inflow, outflow and exit rate held " +
+    "at its reference-window value. A stock relaxing toward its equilibrium, or still " +
+    "growing at a steady net flow, moves with nothing having changed. It is no path's " +
+    "fault and is never ranked.",
+};
+
+const PATH_LABEL = { inflow: "inflow", outflow: "outflow", exit_rate: "exit rate" };
+const PATH_WHY = {
+  inflow: "A flow into this stock. Its row is how much the stock's gap moved because this flow departed from its reference-window value, replayed through the identity.",
+  outflow: "A flow out of this stock. Its row is how much the stock's gap moved because this flow departed from its reference-window value, replayed through the identity. An outflow that rose only because the stock was bigger is credited here too: that is what declaring the outflow (Form F) means.",
+  exit_rate: "The share of the stock open at the start of each period that left during it, derived by the engine. Its row is how much the gap moved because items left faster or slower than in the reference window: the stock relaxed toward a different equilibrium.",
+};
+
+/* A chip naming a contribution's role in an accumulation identity, or "". */
+function pathChip(c) {
+  if (!c || !c.path) return "";
+  return ` <span class="chip lag" title="${esc(PATH_WHY[c.path] || "")}">${esc(PATH_LABEL[c.path] || c.path)}</span>`;
+}
+
+const ACCUMULATION_FORM_LABEL = {
+  flows: "Form F, inflows − outflows",
+  rate: "Form R",
+};
+
+/* "Little's law: equilibrium 151 → 237 (relaxes in ~2.5 → 4.2 weeks)". */
+function equilibriumText(acc, grain) {
+  const eq = acc && acc.equilibrium;
+  if (!eq || !eq.reference || !eq.analysis) return "";
+  const r = eq.reference;
+  const a = eq.analysis;
+  if (r.level == null || a.level == null) return "equilibrium undefined (exit rate not a positive proportion)";
+  const unit = grain && grain !== "day" ? `${grain}s` : "days";
+  const ef = (x) => (x == null ? "—" : x.toFixed(1));
+  return (
+    `equilibrium Σ inflow / exit rate ${fmt(r.level)} → ${fmt(a.level)}` +
+    ` (closes 1 − 1/e of the distance in ${ef(r.e_folding_periods)} → ${ef(a.e_folding_periods)} ${unit})`
+  );
+}
+
+/* The header note on an accumulating stock's RCA node, or null. */
+function accumulationNote(node) {
+  const acc = node && node.accumulation;
+  if (!acc) return null;
+  const form = ACCUMULATION_FORM_LABEL[acc.form] || `form ${acc.form}`;
+  const source =
+    acc.exit_rate_source === "implied"
+      ? ", exit rate implied from the stock"
+      : acc.exit_rate_source === "outflows"
+      ? `, exit rate from ${acc.outflows.join(" + ")}`
+      : "";
+  const opening = acc.opening || {};
+  const eq = equilibriumText(acc, node.grain);
+  return {
+    cls: "chip lag",
+    text: `accumulates · ${form}${source} · replayed from ${fmt(opening.level)} (${opening.period})`,
+    why:
+      `This stock's gap is its identity replayed from its level at the end of the period ` +
+      `before the reference window (${fmt(opening.level)}, ${opening.period}). Momentum is ` +
+      `the replay with every path held at its reference value; each path's row is an exact ` +
+      `Shapley value over replays with that path at its actual value; together they make ` +
+      `the replayed gap (${fmt(acc.replayed_gap)}), and unexplained is the measured gap minus ` +
+      `it. Players are paths, never periods. Intervals come from resampling the reference ` +
+      `window's periods.` +
+      (eq ? ` ${eq}. Little's law holds exactly only at equilibrium or over a long interval: mid-transient this is where the stock is heading, not where it is.` : ""),
+  };
+}
+
+/* Metric-tab rows for a stock's identity, or for the exit rate the engine
+   derived for one. Empty string for every other node. */
+function accumulationDefinitionRows(def) {
+  const acc = def && def.accumulates;
+  if (acc) {
+    const terms = [
+      ...(acc.inflows || []).map((f) => `+ <code>${esc(f)}</code>`),
+      ...(acc.exit_rate
+        ? [`− <code>${esc(acc.exit_rate)}</code> × previous level`]
+        : (acc.outflows || []).map((f) => `− <code>${esc(f)}</code>`)),
+    ].join(" ");
+    const from =
+      acc.exit_rate && (acc.outflows || []).length
+        ? ` <span class="muted">— exit rate derived from ${acc.outflows.map(esc).join(" + ")}, so the identity keeps a measured residual</span>`
+        : acc.exit_rate
+        ? ` <span class="muted">— exit rate implied from the stock, so the identity closes by construction and any write-off or data fault lands in the exit rate</span>`
+        : "";
+    return `<tr><td>Accumulates</td><td>previous level ${terms}${from}</td></tr>`;
+  }
+  if (def && def.exit_rate_of) {
+    return `<tr><td>Exit rate of</td><td><code>${esc(def.exit_rate_of)}</code> <span class="chip lag" title="Derived by the engine, never fetched: the share of the stock open at the start of each period that left during it. Undefined in a period that opened empty. It has no parents: the tree declares it exogenous, so when it moves it is a root.">derived</span></td></tr>`;
+  }
+  return "";
+}
+
+/* The what-if line for an accumulating stock (roadmap S26): where it settles
+   and how long it takes to get there. A scenario's value for a stock is an
+   equilibrium; one that takes years to arrive is a different promise from one
+   that takes weeks, and the delta alone cannot say which. */
+function steadyStateText(node) {
+  const st = node && node.steady_state;
+  if (!st || !st.simulated) return "";
+  const unit = st.grain && st.grain !== "day" ? `${st.grain}s` : "days";
+  const s = st.simulated;
+  const b = st.baseline || {};
+  if (s.e_folding_periods == null) return "steady state undefined: the simulated exit rate is not a proportion";
+  return (
+    `steady state ${fmt(b.level)} → ${fmt(s.level)} (Σ inflow / exit rate ${fmt(b.exit_rate)} → ${fmt(s.exit_rate)}); ` +
+    `95% of the way in ~${Math.round(s.periods_to_95pct)} ${unit}` +
+    ` (e-folding ${s.e_folding_periods.toFixed(1)}${b.e_folding_periods != null ? `, from ${b.e_folding_periods.toFixed(1)}` : ""})`
+  );
+}
+
+/* The table-row form: a chip naming how long the stock takes to settle, the
+   whole sentence on hover. */
+function steadyStateChipHtml(node) {
+  const text = steadyStateText(node);
+  if (!text) return "";
+  const st = node.steady_state;
+  const s = st.simulated || {};
+  const unit = st.grain && st.grain !== "day" ? `${st.grain}s` : "days";
+  const label =
+    s.periods_to_95pct == null ? "no steady state" : `settles in ~${Math.round(s.periods_to_95pct)} ${unit}`;
+  return ` <span class="chip lag" title="${esc(text)}">${esc(label)}</span>`;
 }

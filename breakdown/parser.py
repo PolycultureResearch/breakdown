@@ -943,6 +943,66 @@ class MetricFormat(BaseModel):
         return v
 
 
+#: The two shapes of `accumulates:` (roadmap S26,
+#: `knowledge/time_and_correlated_causes_design.md` §3.2). Named on every
+#: payload that describes an accumulating stock, so a reader can tell which
+#: identity the decomposition replayed.
+ACCUMULATION_FORMS = ("flows", "rate")
+
+
+class Accumulation(BaseModel):
+    """A stock's bookkeeping identity: how it changes from one period to the
+    next (roadmap S26).
+
+    Two forms, told apart by whether `exit_rate` is given:
+
+    - **Form F, `flows`** — `S[t] = S[t-1] + Σ inflows[t] − Σ outflows[t]`.
+      The inflows and outflows are the stock's parents, and each is a path the
+      attribution can credit.
+    - **Form R, `rate`** — `S[t] = S[t-1] · (1 − h[t]) + Σ inflows[t]`, where
+      `h` is the exit rate named by `exit_rate`. The engine derives `h` and
+      adds it to the tree as a `kind: rate` node of that name; the inflows and
+      `h` are the stock's parents. `outflows`, when given, are what `h` is
+      derived *from* (`h = Σ outflows[t] / S[t-1]`), which keeps the identity
+      checkable; without them `h` is implied from the stock itself and the
+      identity closes by construction. They are never parents in this form:
+      `h · S[t-1]` already is the outflow, and listing it twice would count
+      the stall twice.
+
+    Unknown keys are refused rather than ignored: a misspelled `outflow:`
+    silently dropped would turn Form F into a pure accumulation, and the
+    replayed stock would then grow by every unit that actually left.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    inflows: List[str] = Field(default_factory=list)
+    outflows: List[str] = Field(default_factory=list)
+    exit_rate: Optional[str] = None
+
+    @property
+    def form(self) -> str:
+        return "rate" if self.exit_rate is not None else "flows"
+
+    @property
+    def paths(self) -> List[str]:
+        """The stock's parents, in the order the DAG will list them: the
+        players of the window decomposition (inflows first, then the outflows
+        in Form F or the exit rate in Form R)."""
+        if self.exit_rate is not None:
+            return [*self.inflows, self.exit_rate]
+        return [*self.inflows, *self.outflows]
+
+    @property
+    def exit_rate_source(self) -> Optional[str]:
+        """How the engine derives the exit rate: from the declared `outflows`
+        (the identity's residual stays checkable) or `implied` from the stock
+        and its inflows (it closes by construction). None in Form F."""
+        if self.exit_rate is None:
+            return None
+        return "outflows" if self.outflows else "implied"
+
+
 class MetricDefinition(BaseModel):
     name: str
     description: Optional[str] = None
@@ -1126,6 +1186,15 @@ class MetricDefinition(BaseModel):
     # judge, so it does: the field is null, and the UI paints such a metric
     # like `neutral` — arrow and sign, no good/bad colour.
     direction: Optional[str] = None
+    # Roadmap S26: this stock changes only through declared flows (see
+    # `Accumulation`). Its parents are the identity's paths, set from this
+    # block; an author lists them here, never under `parents:`.
+    accumulates: Optional[Accumulation] = None
+    # Set by the parser, never by an author: this node is the exit rate the
+    # engine derives for the named Form R stock (`accumulates.exit_rate`).
+    # A tree that writes it by hand is refused (`MetricTreeConfig`), because
+    # the series it promises comes from the engine and from nowhere else.
+    exit_rate_of: Optional[str] = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -1185,6 +1254,145 @@ class MetricDefinition(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def check_accumulates(self) -> "MetricDefinition":
+        """Roadmap S26: the rules on `accumulates:` that need only this node.
+
+        Runs before every rule that reads `parents`, because it is what sets
+        them: the identity's paths, in `Accumulation.paths` order, which is
+        the order `list(dag.predecessors(name))` will return and so the axis
+        of everything downstream.
+
+        Everything refused here is a declaration that would mean something
+        other than the identity. A learned coefficient (`priors`,
+        `expected_signs`), a dated step (`interventions`) and a lag all
+        describe a regression; this node has none, because the relation of a
+        stock to its flows is bookkeeping, not an estimate. A second identity
+        (`formula`) would compete with it. And a stock with no `source` would
+        have to be *derived* from its flows, which needs the one number no
+        flow carries: where it started.
+        """
+        acc = self.accumulates
+        if acc is None:
+            return self
+        name = self.name
+        if self.kind != "stock":
+            raise ValueError(
+                f"Metric '{name}' declares `accumulates` with `kind: {self.kind}`. "
+                "Only a stock accumulates: its value is a level carried from one "
+                "period to the next, changed by its flows. A flow is already a "
+                "per-period amount, and a rate a ratio. Declare `kind: stock`, or "
+                "drop `accumulates`."
+            )
+        if self.source is None:
+            raise ValueError(
+                f"Metric '{name}' declares `accumulates` but no `source`. The "
+                "identity says how the stock changes, not where it started, so "
+                "the engine needs the stock's own measured level: give it a "
+                "`source`. (A running total nobody measures has no starting level "
+                "to replay from.)"
+            )
+        if self.parents:
+            raise ValueError(
+                f"Metric '{name}' declares both `accumulates` and `parents` "
+                f"{self.parents}. An accumulating stock's parents are its "
+                "identity's paths (the inflows, and the outflows or the exit "
+                "rate) and are set from `accumulates`; list them there only."
+            )
+        offenders = [
+            field
+            for field, present in (
+                ("formula", self.formula is not None),
+                ("lags", bool(self.lags)),
+                ("priors", bool(self.priors)),
+                ("expected_signs", bool(self.expected_signs)),
+                ("interventions", bool(self.interventions)),
+                ("baseline", self.baseline is not None),
+            )
+            if present
+        ]
+        if offenders:
+            raise ValueError(
+                f"Metric '{name}' declares `accumulates` with "
+                f"`{'`, `'.join(offenders)}`. The stock's relation to its flows is "
+                "an identity, not a regression: there is no coefficient for a "
+                "prior or an expected sign, no regressor for a lag or a dated "
+                "step, and a `formula` would be a second identity competing with "
+                "the first. Declare the step or the lag on the flow it happened "
+                "to, or drop `accumulates` and model the stock as a regression."
+            )
+        if self.likelihood != "gaussian":
+            raise ValueError(
+                f"Metric '{name}' declares `likelihood: {self.likelihood}` with "
+                "`accumulates`. The stock's own fit is of its identity's residual "
+                "(signed and centred on zero), so a likelihood for a non-negative "
+                "quantity does not apply. Declare it on the flows whose noise it "
+                "describes."
+            )
+        if not acc.inflows and not acc.outflows:
+            raise ValueError(
+                f"Metric '{name}' declares `accumulates` with no `inflows` and no "
+                "`outflows`. A stock that changes through nothing is a constant; "
+                "name the flows that move it."
+            )
+        if acc.exit_rate is not None and not acc.inflows:
+            raise ValueError(
+                f"Metric '{name}' declares an `exit_rate` with no `inflows`. Form R "
+                "is `S[t] = S[t-1](1 - h[t]) + Σ inflows[t]`; with nothing flowing "
+                "in, the stock only drains, its steady state is zero, and the "
+                "decomposition has one path. Name the inflows, or use Form F "
+                "(`outflows:` without `exit_rate`)."
+            )
+        if acc.exit_rate is not None and not _IDENTIFIER.match(acc.exit_rate):
+            raise ValueError(
+                f"Metric '{name}' names its exit rate '{acc.exit_rate}'. The engine "
+                "adds a metric of that name to the tree, so it must be an "
+                "identifier (letters, digits, underscores; not starting with a "
+                "digit), like every other metric a formula can name."
+            )
+        named: Dict[str, List[str]] = {}
+        for role, names in (
+            ("inflows", acc.inflows),
+            ("outflows", acc.outflows),
+            ("exit_rate", [acc.exit_rate] if acc.exit_rate else []),
+        ):
+            for n in names:
+                named.setdefault(n, []).append(role)
+        repeated = {n: roles for n, roles in named.items() if len(roles) > 1}
+        if repeated:
+            detail = "; ".join(f"'{n}' in {' and '.join(r)}" for n, r in repeated.items())
+            raise ValueError(
+                f"Metric '{name}' names a flow more than once in `accumulates` "
+                f"({detail}). Each flow enters the identity once, with one sign; "
+                "a flow listed twice would be counted twice, and one listed as both "
+                "an inflow and an outflow would cancel itself."
+            )
+        if name in named:
+            raise ValueError(
+                f"Metric '{name}' names itself in its own `accumulates` "
+                f"({', '.join(named[name])}). The identity already carries the "
+                "stock's previous level; its flows are other metrics."
+            )
+        # Rule 4's cap, checked here so a too-wide stock fails at load rather
+        # than minutes into an RCA. Function-scope import for the reason
+        # `Parser._validate_shapley_parents` gives: `engine` imports this module.
+        from breakdown.engine.rca import MAX_ACCUMULATION_PATHS
+
+        n_named = len(acc.inflows) + len(acc.outflows)
+        if max(n_named, len(acc.paths)) > MAX_ACCUMULATION_PATHS:
+            raise ValueError(
+                f"Metric '{name}' declares too many flows in `accumulates`: "
+                f"{n_named} inflows and outflows ({len(acc.paths)} paths), at most "
+                f"{MAX_ACCUMULATION_PATHS} are supported. The window decomposition "
+                "is an exact Shapley value over the paths, which enumerates every "
+                "subset of them (O(2^n)). Sum some flows into an intermediate "
+                "formula node first (`new_business = new_logos + expansions`) and "
+                "name that node here; the identity is unchanged and the "
+                "attribution stays exact."
+            )
+        self.parents = list(acc.paths)
+        return self
+
+    @model_validator(mode="after")
     def check_sparse_is_a_flow(self) -> "MetricDefinition":
         """`sparse` is refused on anything but a fetched `kind: flow` node.
 
@@ -1241,6 +1449,11 @@ class MetricDefinition(BaseModel):
         worse than saying so. Give such a node a `source`.
         """
         if self.source is not None:
+            return self
+        if self.exit_rate_of is not None:
+            # Roadmap S26: the exit rate the engine derives for a Form R stock.
+            # Its series comes from the stock and its flows at load
+            # (`loading.derive_exit_rate`); built by the parser, never written.
             return self
         if self.formula is None:
             raise ValueError(
@@ -1826,6 +2039,108 @@ class MetricTreeConfig(BaseModel):
             "merge them into a single definition."
         )
 
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_handwritten_exit_rates(cls, data: Any) -> Any:
+        """`exit_rate_of` is the parser's mark on a node it built, never an
+        author's (roadmap S26). Read off the raw mapping, because the model
+        cannot tell a value the parser set from one a YAML file supplied."""
+        metrics = data.get("metrics") if isinstance(data, dict) else None
+        for m in metrics or []:
+            if isinstance(m, dict) and "exit_rate_of" in m:
+                raise ValueError(
+                    f"Metric '{m.get('name')}' declares `exit_rate_of`, which the "
+                    "engine sets on the exit rate it derives for a Form R stock "
+                    "and which cannot be written by hand. Name the exit rate in "
+                    "the stock's `accumulates: {exit_rate: <name>}` instead; the "
+                    "engine adds the node and its series."
+                )
+        return data
+
+    @model_validator(mode="after")
+    def add_derived_exit_rates(self) -> "MetricTreeConfig":
+        """Add the exit-rate node of every Form R stock (roadmap S26).
+
+        The node is a `kind: rate` with the stock as its denominator, read one
+        period back (`S[t-1]`, `loading.EXIT_RATE_DENOMINATOR_LAG`), so its
+        window value is `Σ outflow / Σ S[t-1]`: the share of the opening
+        stock that left. It is undefined in a period that opened empty
+        (roadmap S21 fits through such a period; a window aggregate drops it).
+
+        It has no parents. That is the claim Form R makes and the reason it is
+        worth declaring: the exit rate is exogenous to the stock it drains, so
+        when it moves, it is a root, not a consequence. Giving it parents of
+        its own (a regression of the exit rate on staffing, say) is a coherent
+        extension and is refused for now — see `docs/yaml-reference.md`.
+
+        A name that collides with a declared metric is refused, not merged:
+        the author's metric would be silently replaced by the engine's series,
+        or the reverse.
+        """
+        declared = {m.name: m for m in self.metrics}
+        claimed: Dict[str, str] = {}
+        added = []
+        for m in self.metrics:
+            acc = m.accumulates
+            if acc is None or acc.exit_rate is None:
+                continue
+            h = acc.exit_rate
+            if h in declared:
+                raise ValueError(
+                    f"Metric '{m.name}' names its exit rate '{h}', which is already a "
+                    "metric in this tree. The engine derives the exit rate's series "
+                    "and adds the node itself, so the name must be new: a declared "
+                    f"'{h}' would be replaced by the engine's series, or would "
+                    "replace it. Rename one. (To use a rate you already measure, "
+                    "model the stock as a regression on it instead.)"
+                )
+            if h in claimed:
+                raise ValueError(
+                    f"Metrics '{claimed[h]}' and '{m.name}' both name their exit rate "
+                    f"'{h}'. Each stock's exit rate is its own series (its outflow "
+                    "over its own opening level); give each a distinct name."
+                )
+            claimed[h] = m.name
+            source = (
+                f"Σ {' + '.join(acc.outflows)} / {m.name}[t-1]"
+                if acc.outflows
+                else f"({m.name}[t-1] + Σ inflows − {m.name}[t]) / {m.name}[t-1]"
+            )
+            added.append(
+                MetricDefinition(
+                    name=h,
+                    description=(
+                        f"Exit rate of '{m.name}', derived by the engine: the share "
+                        f"of the stock open at the start of each {m.grain} that left "
+                        f"during it, {source}."
+                    ),
+                    grain=m.grain,
+                    kind="rate",
+                    denominator=m.name,
+                    exit_rate_of=m.name,
+                    format=MetricFormat(style="percent", decimals=1),
+                )
+            )
+        self.metrics.extend(added)
+        return self
+
+    @model_validator(mode="after")
+    def check_accumulation_needs_data(self) -> "MetricTreeConfig":
+        """Roadmap S26: no `accumulates` under `provider: none`. The identity
+        replays the stock from its measured level, and a Form R exit rate is
+        derived from measured series; a cold-start tree has neither."""
+        if self.provider.type != "none":
+            return self
+        declared = [m.name for m in self.metrics if m.accumulates is not None]
+        if declared:
+            raise ValueError(
+                f"Metric(s) {declared} declare `accumulates` under `provider: none`. "
+                "The identity is replayed from the stock's measured level, and an "
+                "exit rate is derived from measured series; a cold-start tree has "
+                "neither. Declare the stock as a source with a `baseline` instead."
+            )
+        return self
+
     @model_validator(mode="after")
     def check_interventions_need_data(self) -> "MetricTreeConfig":
         """Roadmap S24, design §5: no interventions under `provider: none`.
@@ -2008,6 +2323,8 @@ class Parser:
             raise ValueError(f"Metric tree contains cycles: {cycles}")
 
         self._validate_grains(G)
+        self._validate_accumulations(G)
+        self.derivation_order = self._derivation_order(G)
         # Two inventories, because they are two different facts and one list
         # could only be read as the weaker of them (roadmap 1.11):
         # `rates_denominator_unanswered` is the lint — nobody has said what
@@ -2318,6 +2635,96 @@ class Parser:
                         f"straddle month boundaries). Declare '{parent}' at "
                         f"'{cg}' instead."
                     )
+
+    @staticmethod
+    def _validate_accumulations(G: nx.DiGraph) -> None:
+        """Roadmap S26: the `accumulates:` rules that need the full node set.
+
+        Every named flow is a `kind: flow` metric of this tree. A stock's
+        identity adds per-period amounts to a level; a stock or a rate in
+        that sum is a unit error the parser *can* see, unlike the one it
+        cannot (cases against units, `docs/yaml-reference.md`), which the
+        load-time check catches by the residual it leaves.
+
+        A Form R stock's `outflows` are not its parents, so the grain rules
+        `_validate_grains` applies to every edge are applied to them here:
+        the exit rate is formed at the stock's grain, and a coarser outflow
+        cannot be split down to it.
+        """
+        for name in G.nodes:
+            defn = G.nodes[name]["definition"]
+            acc = defn.accumulates
+            if acc is None:
+                continue
+            for role, flows in (("inflow", acc.inflows), ("outflow", acc.outflows)):
+                for f in flows:
+                    if f not in G:
+                        raise ValueError(
+                            f"Metric '{name}' names {role} '{f}' in `accumulates`, "
+                            "which is not a metric in the tree."
+                        )
+                    fdefn = G.nodes[f]["definition"]
+                    if fdefn.kind != "flow":
+                        raise ValueError(
+                            f"Metric '{name}' names {role} '{f}' in `accumulates`, "
+                            f"which is `kind: {fdefn.kind}`. The identity adds "
+                            "per-period amounts to a level, so every inflow and "
+                            "outflow must be a `kind: flow` (an amount per period, "
+                            "summed over coarser periods). A rate belongs in "
+                            "`exit_rate`, which the engine derives; a stock cannot "
+                            "flow into another."
+                        )
+                    if role == "outflow" and acc.exit_rate is not None:
+                        fg, sg = fdefn.grain, defn.grain
+                        if is_finer(sg, fg) or (is_finer(fg, sg) and not nests_in(fg, sg)):
+                            raise ValueError(
+                                f"Metric '{name}' (grain '{sg}') derives its exit rate "
+                                f"from outflow '{f}' at grain '{fg}'. The exit rate is "
+                                f"formed per {sg}, so the outflow must be at that grain "
+                                "or a finer one that nests in it."
+                            )
+                        if fdefn.bind is not None and fdefn.bind.is_non_additive and fg != sg:
+                            raise ValueError(
+                                f"Metric '{name}' (grain '{sg}') derives its exit rate "
+                                f"from outflow '{f}', bound at grain '{fg}' with "
+                                f"`agg: {fdefn.bind.agg}`, which cannot be summed up to "
+                                f"a {sg}. Declare '{f}' at grain '{sg}'."
+                            )
+
+    @staticmethod
+    def _derivation_order(G: nx.DiGraph) -> List[str]:
+        """The order in which the loader computes every derived series.
+
+        A derived formula node needs its parents first, which topological
+        order gives. A derived exit rate (roadmap S26) needs its stock's
+        *inflows and outflows*, and only the inflows are its stock's parents —
+        not its own — so the DAG's order does not promise them. This builds
+        the data-dependency graph instead (a derived node depends on what its
+        series is computed from) and sorts that. A cycle in it would be a
+        series defined in terms of itself, which no order can compute: say so
+        here rather than as a missing column at load.
+        """
+        deps = nx.DiGraph()
+        for name in G.nodes:
+            deps.add_node(name)
+            defn = G.nodes[name]["definition"]
+            if not defn.derived:
+                continue
+            if defn.exit_rate_of is not None:
+                stock = G.nodes[defn.exit_rate_of]["definition"]
+                needs = [*stock.accumulates.inflows, *stock.accumulates.outflows]
+            else:
+                needs = list(G.predecessors(name))
+            for n in needs:
+                deps.add_edge(n, name)
+        if not nx.is_directed_acyclic_graph(deps):
+            cycles = list(nx.simple_cycles(deps))
+            raise ValueError(
+                f"Derived series depend on themselves: {cycles}. An exit rate is "
+                "computed from its stock's flows, so none of those flows may be "
+                "derived from the exit rate in turn."
+            )
+        return [n for n in nx.topological_sort(deps) if G.nodes[n]["definition"].derived]
 
     def get_metric(self, name: str) -> Optional[MetricDefinition]:
         if name not in self.dag:

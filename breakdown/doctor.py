@@ -1642,8 +1642,10 @@ def _check_stock_period_folds(config: MetricTreeConfig) -> CheckResult:
             " ".join(found.refusals),
             "serve refuses this tree at load until it is fixed",
         )
-    if found.unverified:
-        return CheckResult.warn("stock period folds", " ".join(found.unverified))
+    if found.unverified or found.accumulation_mismatches:
+        return CheckResult.warn(
+            "stock period folds", " ".join(found.unverified + found.accumulation_mismatches)
+        )
     return CheckResult.ok(
         "stock period folds", "no stock is summed, counted or averaged over a period"
     )

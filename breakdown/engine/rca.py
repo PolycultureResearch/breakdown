@@ -74,6 +74,7 @@ the decomposition) or `"definitional"` (the node is **derived** — its series i
 the formula, so the zero means nothing was checked).
 """
 
+import math
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import networkx as nx
@@ -233,6 +234,10 @@ def _earliest_readable_reference(dag: nx.DiGraph, data, target: str) -> pd.Times
         defn = dag.nodes[node]["definition"]
         lags = defn.lags or {}
         max_lag = max((lags.get(p, 0) for p in parents), default=0)
+        # Roadmap S26: an accumulating stock is replayed from its level one
+        # period before the reference window, so that period must exist too.
+        if defn.accumulates is not None:
+            max_lag = max(max_lag, 1)
         floor = max(floor, shift_periods(pd.Timestamp(frame["date"].min()), max_lag, grain))
         # Roadmap S24: a node's `fit_start` cuts its fit window, and the
         # reference must lie inside the fitted period — so the default block
@@ -597,6 +602,15 @@ def _node_out(**fields) -> Dict[str, Any]:
         "components": None,
         "interaction": None,
         "contributions": [],
+        # Roadmap S26: on a stock that declares `accumulates`, what the window
+        # decomposition replayed — the form, the flows, how the exit rate was
+        # derived, the opening level it started from, the gap the replay
+        # produced (so `unexplained` can be checked against it), each path's
+        # reference-window baseline, and, in Form R, the steady state the
+        # stock was relaxing toward in each window (Little's law). Null on
+        # every other node. Its `momentum` is under `components`, its paths
+        # under `contributions` with `path` naming each one's role.
+        "accumulation": None,
     }
     record.update(fields)
     return record
@@ -1517,7 +1531,9 @@ def plan_rca_fits(
     for node in sorted(nodes_in_scope):
         defn = dag.nodes[node]["definition"]
         parents = list(dag.predecessors(node))
-        if (not parents and not defn.interventions) or defn.formula:
+        # An accumulating stock (roadmap S26) is decomposed by replaying its
+        # identity, like a formula node: nothing to fit.
+        if (not parents and not defn.interventions) or defn.formula or defn.accumulates:
             continue
         grain, frame, snapped_ref, snapped_an = scoped[node]
         if snapped_ref is None:
@@ -1887,10 +1903,50 @@ def run_rca(
         dropped_interventions = None
         interaction = None
         unexplained_status = None
+        accumulation = None
         if not parents and not defn.interventions:
             attribution_method = None
             unexplained = None
             ci_status = None
+        elif defn.accumulates is not None:
+            # Roadmap S26: momentum as a component, a Shapley value per path.
+            attribution_method = "accumulation"
+            try:
+                acc_out = accumulation_attribution(
+                    data,
+                    node,
+                    defn,
+                    parents,
+                    frame,
+                    grain,
+                    snapped_ref,
+                    snapped_an,
+                    gap,
+                    ci_scale,
+                    rng,
+                )
+            except NonFiniteAttribution as e:
+                if node == target:
+                    raise
+                nodes_out[node] = _node_out(
+                    status="attribution_failed",
+                    status_reason=str(e),
+                    grain=grain,
+                    effective_windows=effective_windows,
+                    baseline=baseline,
+                    actual=actual,
+                    gap=gap,
+                    relative_change=relative_change,
+                    attribution_method=attribution_method,
+                    **rate_fields,
+                )
+                continue
+            contributions = acc_out["contributions"]
+            components = acc_out["components"]
+            unexplained = acc_out["unexplained"]
+            unexplained_status = acc_out["unexplained_status"]
+            ci_status = acc_out["ci_status"]
+            accumulation = acc_out["accumulation"]
         elif defn.formula:
             attribution_method = "shapley"
             try:
@@ -2579,6 +2635,7 @@ def run_rca(
             components=components,
             interaction=interaction,
             contributions=contributions,
+            accumulation=accumulation,
             **rate_fields,
         )
 
@@ -2606,6 +2663,361 @@ def run_rca(
             draws=draws,
         )
     return result
+
+
+# --- Accumulating stocks (roadmap S26) ----------------------------------------
+#
+# A stock that declares `accumulates:` is decomposed by replaying its identity,
+# not by a regression (`knowledge/time_and_correlated_causes_design.md` §3.3).
+# The replay starts from the stock's measured level just before the reference
+# window and runs through the analysis window. Holding every path at its
+# reference-window value gives the **momentum** path: what the stock would have
+# done anyway, given where it started. Each path (an inflow, an outflow, or the
+# exit rate) is a Shapley player over the replays: a coalition takes its
+# members at their actual values and everyone else at baseline. Momentum is a
+# component, like `components.trend` (nobody's fault, never ranked), and the
+# players are paths, never periods (rule 4: 2^(paths × periods) is not a cost
+# anyone can pay, and the convention it would impose has no meaning).
+
+#: Most paths (inflows plus outflows, or inflows plus the exit rate) an
+#: accumulating stock may have and still be attributed exactly. The
+#: decomposition evaluates every subset of them, under the tree's lock, once
+#: exactly and once per bootstrap replicate; 2^10 replays of a window-length
+#: recursion is well under a second, and the parser refuses a wider stock at
+#: load with the same remedy.
+MAX_ACCUMULATION_PATHS = 10
+
+
+def _accumulation_shapley(players: List[str], value) -> Tuple[Dict[str, np.ndarray], Any, Any]:
+    """Exact Shapley values of `players` under `value`, plus the value of the
+    empty and the full coalition.
+
+    `value(coalition)` returns an array (one entry per bootstrap replicate,
+    or a single entry for the exact decomposition). Every subset is evaluated
+    once and the marginal contributions are weighted in closed form, so the
+    values sum to `value(all) − value(none)` exactly: efficiency, which is
+    what makes momentum plus the paths reconcile with the replayed gap.
+    """
+    n = len(players)
+    if n > MAX_ACCUMULATION_PATHS:
+        raise ValueError(
+            f"An accumulating stock has too many paths for exact attribution: {n} "
+            f"paths, at most {MAX_ACCUMULATION_PATHS} are supported (every subset "
+            "is replayed, O(2^n)). Sum some flows into an intermediate formula node "
+            "and name that node in `accumulates`; the identity is unchanged and the "
+            "attribution stays exact."
+        )
+    values = {}
+    for mask in range(1 << n):
+        values[mask] = np.asarray(
+            value(frozenset(players[i] for i in range(n) if mask >> i & 1)), dtype=float
+        )
+    weight = [math.factorial(k) * math.factorial(n - k - 1) / math.factorial(n) for k in range(n)]
+    phi: Dict[str, np.ndarray] = {}
+    for i, p in enumerate(players):
+        bit = 1 << i
+        total = np.zeros_like(values[0])
+        for mask, v in values.items():
+            if not mask & bit:
+                total = total + weight[bin(mask).count("1")] * (values[mask | bit] - v)
+        phi[p] = total
+    return phi, values[0], values[(1 << n) - 1]
+
+
+def _replay_gap(
+    opening: float,
+    inflow: np.ndarray,
+    drain: np.ndarray,
+    form: str,
+    weights: np.ndarray,
+) -> np.ndarray:
+    """The window gap of one replayed path, `Σ weights[t] · S[t]`.
+
+    `inflow` and `drain` are `(B, T)`: total inflow per period, and the total
+    outflow (Form F) or the exit rate (Form R). `weights` is `+1/n` over the
+    analysis window, `−1/m` over the reference window and 0 between them, so
+    the sum is `mean_analysis(S) − mean_reference(S)` without holding the
+    `(B, T)` path of every coalition at once.
+
+    Form F is linear and needs no loop: `S[t] = S0 + cumsum(in − out)`, and
+    the weights sum to zero, so the gap is the net flow against the tent
+    `Σ_{s ≥ t} weights[s]` (design §3.1, Appendix A.2). Form R multiplies the
+    level by `1 − h` every period, so it is replayed.
+    """
+    if form == "flows":
+        tent = np.cumsum(weights[::-1])[::-1]
+        return (inflow - drain) @ tent + opening * float(weights.sum())
+    level = np.full(inflow.shape[0], float(opening))
+    gap = np.zeros(inflow.shape[0])
+    for t in range(inflow.shape[1]):
+        level = level * (1.0 - drain[:, t]) + inflow[:, t]
+        if weights[t]:
+            gap = gap + weights[t] * level
+    return gap
+
+
+def accumulation_attribution(
+    data,
+    node: str,
+    defn,
+    players: List[str],
+    frame: pd.DataFrame,
+    grain: str,
+    snapped_ref,
+    snapped_an,
+    gap: float,
+    ci_scale: float,
+    rng,
+) -> Dict[str, Any]:
+    """Decompose an accumulating stock's window gap into momentum and paths.
+
+    `players` is `list(dag.predecessors(node))`: the identity's paths, in the
+    order the parser set them. Returns the node-record fields this owns:
+    `contributions` (one per path, `path` naming its role), `components`
+    (`momentum`), `unexplained` and its status, `ci_status`, and the
+    `accumulation` block. Raises `NonFiniteAttribution` when the replay has
+    nothing to start from or a path has no value inside the span; `run_rca`
+    degrades that to the node's `attribution_failed`, as it does a formula
+    node's zero denominator.
+
+    **What is exact and what is uncertain.** The decomposition is arithmetic
+    on observed series, like a formula node's: the point estimates are the
+    exact Shapley values. Its uncertainty is in the baseline, each path's
+    reference-window value. The interval comes from resampling the reference
+    periods with the circular block bootstrap every other window uses,
+    jointly across paths, and replaying every coalition per replicate. The
+    replayed gap with every path at its actual value does not depend on the
+    baseline, so momentum and the paths trade off against each other
+    replicate by replicate and always sum to it.
+
+    **The residual.** `unexplained = gap − replayed gap`: how far the
+    measured stock departs from what its declared flows put there, weighted
+    the way the window means weight it. Measured in Form F and in Form R with
+    declared outflows. Zero by construction when the exit rate is implied from
+    the stock itself, and labelled `definitional`: what would have been the
+    residual (a write-off, a migration, a data fault) is inside the exit rate.
+    """
+    acc = defn.accumulates
+    form = acc.form
+    role = {p: "inflow" for p in acc.inflows}
+    if form == "flows":
+        role.update({p: "outflow" for p in acc.outflows})
+    else:
+        role[acc.exit_rate] = "exit_rate"
+
+    ref_first, an_last = snapped_ref.first_start, snapped_an.last_start
+    span = frame.loc[(frame["date"] >= ref_first) & (frame["date"] <= an_last)]
+    dates = pd.DatetimeIndex(span["date"])
+    expected = int(steps_between(pd.DatetimeIndex([an_last]), ref_first, grain)[0]) + 1
+    if len(dates) != expected:
+        raise NonFiniteAttribution(
+            f"Accumulation replay for '{node}' needs every {grain} from "
+            f"{ref_first.date()} to {an_last.date()}, and {expected - len(dates)} of "
+            f"them are missing from the periods '{node}' and its paths {players} all "
+            "cover. The identity carries the level from one period to the next, so "
+            "it cannot step over a gap."
+        )
+
+    stock = ensure_grained(data).series(node, grain)
+    opening_at = shift_periods(ref_first, -1, grain)
+    opening_row = stock.loc[stock["date"] == opening_at, node]
+    opening = float(opening_row.iloc[0]) if len(opening_row) else float("nan")
+    if not np.isfinite(opening):
+        raise NonFiniteAttribution(
+            f"Accumulation replay for '{node}' starts from its level at the end of the "
+            f"{grain} before the reference window ({opening_at.date()}), and "
+            f"'{node}' has no value there. Start the reference window one {grain} "
+            "later, or load one more period of history."
+        )
+
+    actual = {p: span[p].to_numpy(dtype=float) for p in players}
+    bad = {p: dates[~np.isfinite(v)] for p, v in actual.items() if not np.isfinite(v).all()}
+    if bad:
+        clauses = "; ".join(
+            f"'{p}' on {len(d)} {grain}(s) "
+            f"({', '.join(str(x.date()) for x in d[:_MAX_SHOWN_DATES])}"
+            f"{', …' if len(d) > _MAX_SHOWN_DATES else ''})"
+            for p, d in bad.items()
+        )
+        why = (
+            " An exit rate is undefined where the stock opened the period empty, and "
+            "the replay cannot say how fast a non-empty stock would have drained there."
+            if form == "rate" and acc.exit_rate in bad
+            else ""
+        )
+        raise NonFiniteAttribution(
+            f"Accumulation replay for '{node}' has no value for {clauses}, between "
+            f"{ref_first.date()} and {an_last.date()}.{why} Choose windows that avoid "
+            "those periods, or fix the series at the source."
+        )
+
+    is_ref = np.asarray((dates >= ref_first) & (dates <= snapped_ref.last_start))
+    is_an = np.asarray((dates >= snapped_an.first_start) & (dates <= an_last))
+    n_ref, n_an = int(is_ref.sum()), int(is_an.sum())
+    weights = np.where(is_an, 1.0 / n_an, 0.0) - np.where(is_ref, 1.0 / n_ref, 0.0)
+    levels = span[node].to_numpy(dtype=float)
+    opening_levels = np.r_[opening, levels[:-1]]
+    T = len(dates)
+
+    def baseline_of(p: str, idx: np.ndarray) -> np.ndarray:
+        """Each path's reference-window value over the resampled periods
+        `idx` (`(B, m)` positions in the reference window). An exit rate's is
+        Σ outflow / Σ opening level, the aggregate its own node reports."""
+        vals = actual[p][is_ref][idx]
+        if role[p] != "exit_rate":
+            return vals.mean(axis=1)
+        w = opening_levels[is_ref][idx]
+        return (vals * w).sum(axis=1) / w.sum(axis=1)
+
+    inflows = [p for p in players if role[p] == "inflow"]
+    drains = [p for p in players if role[p] != "inflow"]
+
+    def value_with(base: Dict[str, np.ndarray]):
+        b = len(next(iter(base.values())))
+
+        def path(p, coalition):
+            if p in coalition:
+                return np.broadcast_to(actual[p], (b, T))
+            return np.broadcast_to(base[p][:, None], (b, T))
+
+        def value(coalition) -> np.ndarray:
+            inflow = np.zeros((b, T))
+            drain = np.zeros((b, T))
+            for p in inflows:
+                inflow = inflow + path(p, coalition)
+            for p in drains:
+                drain = drain + path(p, coalition)
+            return _replay_gap(opening, inflow, drain, form, weights)
+
+        return value
+
+    base_exact = {p: baseline_of(p, np.arange(n_ref)[None, :]) for p in players}
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        phi, momentum_v, replayed_v = _accumulation_shapley(players, value_with(base_exact))
+    momentum, replayed = float(momentum_v[0]), float(replayed_v[0])
+    phi_exact = {p: float(v[0]) for p, v in phi.items()}
+    if not np.isfinite([momentum, replayed, *phi_exact.values()]).all():
+        raise NonFiniteAttribution(
+            f"Accumulation replay for '{node}' is not a finite number over these "
+            "windows (the replayed level overflowed or a baseline divided by zero). "
+            "Check the paths' units, and that the stock was not empty all through "
+            "the reference window."
+        )
+
+    single_period = n_ref == 1
+    idx = block_bootstrap_indices(n_ref, N_BOOT, rng, block=BOOT_BLOCK[grain])
+    base_boot = {p: baseline_of(p, idx) for p in players}
+    degenerate_inputs = any(degenerate_means(v) for v in base_boot.values())
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        phi_b, momentum_b, _ = _accumulation_shapley(players, value_with(base_boot))
+    withheld_nonfinite = False
+
+    def interval(samples: np.ndarray):
+        nonlocal withheld_nonfinite
+        if single_period:
+            return None, None
+        finite = samples[np.isfinite(samples)]
+        if finite.size < samples.size:
+            withheld_nonfinite = True
+        if finite.size < MIN_CI_REPLICATES:
+            withheld_nonfinite = True
+            return None, None
+        lo, hi = float(np.percentile(finite, 2.5)), float(np.percentile(finite, 97.5))
+        if hi - lo <= DEGENERATE_CI_REL * ci_scale:
+            return None, None
+        return [lo, hi], finite
+
+    contributions = []
+    for p in players:
+        ci, finite = interval(phi_b[p])
+        contributions.append(
+            {
+                "parent": p,
+                "path": role[p],
+                "estimate": phi_exact[p],
+                "share_of_gap": share_of_gap(phi_exact[p], gap, ci_scale),
+                "ci_95": ci,
+                **direction_fields(finite),
+            }
+        )
+    momentum_ci, _ = interval(momentum_b)
+    components = {"momentum": {"estimate": momentum, "ci_95": momentum_ci}}
+
+    if acc.exit_rate_source == "implied":
+        unexplained, unexplained_status = 0.0, "definitional"
+    else:
+        unexplained, unexplained_status = gap - replayed, "measured"
+
+    ci_status = (
+        "degenerate_single_period"
+        if single_period
+        else "degenerate_bootstrap_spread"
+        if degenerate_inputs
+        else "nonfinite_bootstrap_replicates"
+        if withheld_nonfinite
+        else "ok"
+    )
+
+    block_out: Dict[str, Any] = {
+        "form": form,
+        "inflows": list(acc.inflows),
+        "outflows": list(acc.outflows),
+        "exit_rate": acc.exit_rate,
+        "exit_rate_source": acc.exit_rate_source,
+        "opening": {"period": str(opening_at.date()), "level": opening},
+        "replayed_gap": replayed,
+        "baselines": {p: float(v[0]) for p, v in base_exact.items()},
+        "equilibrium": None,
+    }
+    if form == "rate":
+        h = acc.exit_rate
+        inflow_total = sum(actual[p] for p in inflows)
+        block_out["equilibrium"] = {
+            "reference": steady_state(float(inflow_total[is_ref].mean()), float(base_exact[h][0])),
+            "analysis": steady_state(
+                float(inflow_total[is_an].mean()),
+                _weighted(actual[h][is_an], opening_levels[is_an]),
+            ),
+        }
+    return {
+        "contributions": contributions,
+        "components": components,
+        "unexplained": unexplained,
+        "unexplained_status": unexplained_status,
+        "ci_status": ci_status,
+        "accumulation": block_out,
+    }
+
+
+def _weighted(values: np.ndarray, weights: np.ndarray) -> float:
+    total = float(weights.sum())
+    return float((values * weights).sum() / total) if total else float("nan")
+
+
+def e_folding_periods(h: float) -> Optional[float]:
+    """Periods for a stock draining at exit rate `h` to close `1 − 1/e` of
+    its distance to equilibrium: `−1 / ln(1 − h)`, about `1/h` for a small
+    rate. None where that is not a finite positive time: an exit rate of 0
+    never relaxes, and one of 1 or more empties the stock in a period (or
+    describes a data fault)."""
+    if not np.isfinite(h) or h <= 0.0 or h >= 1.0:
+        return None
+    return float(-1.0 / math.log1p(-h))
+
+
+def steady_state(inflow: float, h: float) -> Dict[str, Optional[float]]:
+    """Little's law on a Form R stock (design §3.4, §3.8): the level `S* = Σ
+    inflow / h` the stock relaxes toward at these rates, and how fast.
+
+    Little's law holds exactly only at equilibrium or over a long interval;
+    mid-transient `S*` is where the stock is heading, not where it is, and
+    the e-folding time says how long the trip takes. Every field is `None`
+    for an exit rate that is not a positive proportion: there is no
+    equilibrium to head for.
+    """
+    if not (np.isfinite(inflow) and np.isfinite(h)) or h <= 0.0 or h > 1.0:
+        return {"level": None, "exit_rate": None, "e_folding_periods": None}
+    return {"level": inflow / h, "exit_rate": h, "e_folding_periods": e_folding_periods(h)}
 
 
 def _hop_weights(contributions) -> Dict[str, float]:
@@ -2692,8 +3104,20 @@ def _rank_causes(dag, target, nodes_in_scope, nodes_out):
     #   node in scope with its own status, gap and reason, and that is the
     #   inventory. This list answers a narrower question, which paths carry
     #   influence, and about such a node it has nothing to say.
+    # Roadmap S26: an accumulating stock is ranked on what its identity leaves
+    # to it, not on its whole gap. A node's score includes everything its
+    # parents explain, so an ancestor can never outscore its child, and a
+    # stock whose exit rate fell would always rank above the exit rate that
+    # moved it. The paths' hop weights are exactly the part handed upward;
+    # what stays is the momentum and the residual, the stock's own.
+    def ranked_score(n: str) -> float:
+        if dag.nodes[n]["definition"].accumulates is None:
+            return score[n]
+        passed = sum(_hop_weights(nodes_out[n]["contributions"]).values())
+        return score[n] * max(0.0, 1.0 - passed)
+
     ranked = [
-        {"metric": n, "score": score[n], "via": via[n]}
+        {"metric": n, "score": ranked_score(n), "via": via[n]}
         for n in nodes_in_scope
         if n != target and n in via
     ]

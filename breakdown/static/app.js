@@ -1146,6 +1146,8 @@ function buildRcaReportHtml(res, treePng, stripPng) {
     if (ivn2) bits.push(ivn2.text);
     const din2 = droppedInterventionsNote(node);
     if (din2) bits.push(din2.text);
+    const an2 = accumulationNote(node);
+    if (an2) bits.push(an2.text);
     return bits.length ? ` · ${esc(bits.join(" · "))}` : "";
   };
 
@@ -1194,6 +1196,8 @@ function buildRcaReportHtml(res, treePng, stripPng) {
       const claim = interventionClaim(iv);
       if (claim) out.push(`<strong><code>${esc(iv.name)}</code>:</strong> ${esc(claim)}`);
     });
+    const anFull = accumulationNote(node);
+    if (anFull) out.push(`<strong>${esc(anFull.text)}.</strong> ${esc(anFull.why)}`);
     const dinFull = droppedInterventionsNote(node);
     if (dinFull) {
       out.push(`<strong>${esc(dinFull.text.replace(/^⚠\s*/, ""))}.</strong> ${esc(dinFull.reasons)} ${esc(dinFull.why)}`);
@@ -1288,7 +1292,7 @@ function buildRcaReportHtml(res, treePng, stripPng) {
           <h4>Detailed — per-parent split (means + co-movement = total)</h4>
           <table><tr><th>Parent</th><th class="num">means</th><th class="num">co-movement</th><th class="num">total Δ</th><th class="num">95% CI</th><th class="num">P(dir)</th></tr>${detRows}</table>`;
       } else {
-        const rows = node.contributions.map((c) => `<tr><td><code>${esc(c.parent)}</code>${lagLine(c, node.grain)}${parentRangeLine(c)}</td>${num(fmt(c.estimate))}${num(c.share_of_gap == null ? "—" : pct(c.share_of_gap))}${num(ciCell(c.ci_95))}${num(pctDir(c.prob_same_direction, c.prob_same_direction_censored))}</tr>`).join("");
+        const rows = node.contributions.map((c) => `<tr><td><code>${esc(c.parent)}</code>${pathChip(c)}${lagLine(c, node.grain)}${parentRangeLine(c)}</td>${num(fmt(c.estimate))}${num(c.share_of_gap == null ? "—" : pct(c.share_of_gap))}${num(ciCell(c.ci_95))}${num(pctDir(c.prob_same_direction, c.prob_same_direction_censored))}</tr>`).join("");
         // Same rows, same rule as the live table — via one function, so the two
         // cannot disagree about whether trend and seasonal are part of the sum.
         const comps = componentRowsHtml(node, 5, shareOf, ciCell);
@@ -1495,7 +1499,9 @@ function beliefEdgeLabel(def, parent) {
 
 function nodeType(def) {
   if (!def.parents || def.parents.length === 0) return "source";
-  return def.formula ? "formula" : "prob";
+  // An accumulating stock (roadmap S26) is an identity, not a regression: its
+  // edges are drawn as a formula's are, and no β is ever learned on them.
+  return def.formula || def.accumulates ? "formula" : "prob";
 }
 
 /* ---------- node cards ----------
@@ -2272,7 +2278,7 @@ function buildGraph() {
     });
   });
   state.dag.edges.forEach(([src, dst]) => {
-    const kind = defs[dst].formula ? "formula" : "prob";
+    const kind = defs[dst].formula || defs[dst].accumulates ? "formula" : "prob";
     state.revAdj[dst].push(src);
     state.fwdAdj[src].push(dst);
     // Cold start: a probabilistic edge's "fit" is its stated prior — label it
@@ -2393,7 +2399,7 @@ function markFitted() {
 function labelBetaEdges(name, metricData) {
   const def = metricData.definition;
   const summary = metricData.summary;
-  if (!summary || def.formula || !def.parents.length) return;
+  if (!summary || def.formula || def.accumulates || !def.parents.length) return;
   const axis = Array.isArray(metricData.fitted_parents) ? metricData.fitted_parents : def.parents;
   (metricData.dropped_parents || []).forEach((d) => {
     const edge = state.cy.getElementById(`${d.parent}->${name}`);
@@ -2445,7 +2451,13 @@ async function selectMetric(name) {
 function renderMetricTab(name, data) {
   const def = data.definition;
   const type = nodeType(def);
-  const typeLabel = { source: "Source", prob: "Probabilistic", formula: "Formula" }[type];
+  // An accumulating stock is drawn as an identity (`nodeType`), and labelled
+  // as the identity it is rather than as a formula it does not declare.
+  const typeLabel = def.accumulates
+    ? "Accumulates"
+    : def.exit_rate_of
+    ? "Exit rate"
+    : { source: "Source", prob: "Probabilistic", formula: "Formula" }[type];
   const fitted = state.meta.fitted.includes(name);
 
   const grain = def.grain || "day";
@@ -2509,6 +2521,7 @@ function renderMetricTab(name, data) {
           ? ` <span class="chip lag" title="This node has no source of its own: its series is computed from the formula at load, and nothing was fetched to check the identity against. Its RCA 'unexplained' is zero by definition, not by measurement.">derived</span>`
           : ` <span class="chip lag" title="This node is fetched independently and the identity is checked against the fetched series, so its RCA 'unexplained' is a real measurement of how far the identity missed.">measured</span>`
       }</td></tr>` : ""}
+      ${accumulationDefinitionRows(def)}
       ${def.denominator
         ? `<tr><td>Denominator</td><td><code>${esc(def.denominator)}</code> <span class="muted">— a window's rate is Σnumerator / Σ${esc(def.denominator)}, so a period with none drops out</span></td></tr>`
         : def.kind === "rate"
@@ -2710,10 +2723,20 @@ function renderPosterior(name, data) {
   const def = data.definition;
   const summary = data.summary;
 
+  if (!summary && def.accumulates && def.accumulates.exit_rate && !(def.accumulates.outflows || []).length) {
+    // Roadmap S26: the exit rate is implied from this stock, so its identity
+    // closes by construction and there is no residual for a model to fit.
+    box.innerHTML = `<p style="color:var(--muted);font-size:12.5px;margin:4px 0">
+      Nothing to fit: the exit rate <code>${esc(def.accumulates.exit_rate)}</code> is implied
+      from this stock and its inflows, so the identity closes in every period and the
+      stock has no residual of its own. Its Root cause decomposition needs no fit.
+      Declare <code>outflows</code> to keep a residual to model.</p>`;
+    return;
+  }
   if (!summary) {
     box.innerHTML = `<p style="color:var(--muted);font-size:12.5px;margin:4px 0">
       No model fitted yet. Run an analysis below to estimate this metric's
-      trend, seasonality${def.parents.length && !def.formula ? " and causal coefficients" : ""}.</p>`;
+      trend, seasonality${def.parents.length && !def.formula && !def.accumulates ? " and causal coefficients" : ""}.</p>`;
     return;
   }
 
@@ -4001,6 +4024,11 @@ function renderRcaTab() {
       const interventionNote = ivn
         ? ` · <span class="${ivn.cls}" title="${esc(ivn.why)}">${esc(ivn.text)}</span>`
         : "";
+      // Roadmap S26: what an accumulating stock's decomposition replayed.
+      const an = accumulationNote(node);
+      const accNote = an
+        ? ` · <span class="${an.cls}" title="${esc(an.why)}">${esc(an.text)}</span>`
+        : "";
       const din = droppedInterventionsNote(node);
       const droppedIvNote = din
         ? ` · <span class="${din.cls}" title="${esc(`${din.reasons}\n\n${din.why}`)}">${esc(din.text)}</span>`
@@ -4056,7 +4084,7 @@ function renderRcaTab() {
         rows = node.contributions
           .map(
             (c) => `<tr>
-              <td><code>${esc(c.parent)}</code>${lagChip(c, node.grain)}${parentRangeFlags(c)}</td>
+              <td><code>${esc(c.parent)}</code>${pathChip(c)}${lagChip(c, node.grain)}${parentRangeFlags(c)}</td>
               <td class="num">${fmt(c.estimate)}</td>
               <td class="num">${c.share_of_gap === null ? "—" : pct(c.share_of_gap)}</td>
               <td class="num">${ciCell(c.ci_95)}</td>
@@ -4101,7 +4129,7 @@ function renderRcaTab() {
       }
       return `
         <div class="attr-block">
-          <h4>${esc(name)} <span class="method">· ${method}${fitNote}${snapNote}${ciNote}${fitNote2}${khatFlag}${signNote}${collinNote}${ppcNoteHtml}${seasNote}${zeroNote}${unobservedNote}${droppedNote}${interventionNote}${droppedIvNote}${rangeChips}</span></h4>
+          <h4>${esc(name)} <span class="method">· ${method}${fitNote}${snapNote}${ciNote}${fitNote2}${khatFlag}${signNote}${collinNote}${ppcNoteHtml}${seasNote}${zeroNote}${unobservedNote}${droppedNote}${interventionNote}${droppedIvNote}${accNote}${rangeChips}</span></h4>
           ${rangeLines}
           <table class="data-table">
             ${header}
@@ -4889,6 +4917,10 @@ function renderWhatifResults() {
         <div class="wf-ci">Δ ${fmt(node.delta.estimate)} · 95% CI [${fmt(ci[0])}, ${fmt(ci[1])}] · P(direction) ${pctDir(node.prob_direction, node.prob_direction_censored)}${
           bci ? ` · baseline belief [${fmt(bci[0])}, ${fmt(bci[1])}]` : ""
         }</div>${
+          // Roadmap S26: a stock's simulated value is an equilibrium; say
+          // where it is and how long the stock takes to get there.
+          steadyStateText(node) ? `<div class="wf-ci">${esc(steadyStateText(node))}</div>` : ""
+        }${
           fitQualityNote(node)
             ? `<div class="wf-warning">${esc(fitQualityNote(node).text)} — <code>${esc(name)}</code>: ${esc(fitQualityNote(node).why)} This outcome is propagated through that fit.</div>`
             : ""
@@ -4917,7 +4949,7 @@ function renderWhatifResults() {
           fitQualityNote(node)
             ? ` <span class="cause-flag" title="${esc(fitQualityNote(node).why + " This row is propagated through that fit.")}">${esc(fitQualityNote(node).text)}</span>`
             : ""
-        }${khatChipHtml(node)}${collinChipHtml(node)}${ppcChipHtml(node)}</td>
+        }${khatChipHtml(node)}${collinChipHtml(node)}${ppcChipHtml(node)}${steadyStateChipHtml(node)}</td>
         <td class="num">${fmt(node.baseline)} → ${fmt(node.simulated)}${
           node.window_aggregate ? `<br><span class="muted">${windowBasisHtml(node)}</span>` : ""
         }</td>

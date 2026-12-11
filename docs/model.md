@@ -925,7 +925,9 @@ lumping them into `unexplained`:
   flat *interval width* is not. `components.trend` is usually the number that
   gets narrated, so treat it as the least conservative figure in the response.
 
-Formula nodes and roots have `components: null`.
+Formula nodes and roots have `components: null`. An accumulating stock has one
+component of its own, `momentum`: what it would have done with every flow held
+at its reference value (see [Accumulating stocks](#accumulating-stocks)).
 
 ### `unexplained`
 
@@ -951,6 +953,12 @@ remainder is reported as `unexplained`.
   verifies the identity against the fetched series at **load**, over the whole
   window, and warns with the worst periods, so drift is reported even where no
   RCA looks.)
+
+- For an **accumulating stock** it is the measured gap minus the gap of the
+  replayed identity: what the stock did outside its declared flows. It is
+  `"definitional"` when the stock's exit rate is implied from the stock itself,
+  because then the identity closes by construction and any such change is
+  inside the exit rate ([Accumulating stocks](#the-derived-exit-rate)).
 
 `unexplained_status` is `"measured"` everywhere else, including on every
 probabilistic node. The distinction exists because a zero that was measured and
@@ -980,6 +988,12 @@ parents' weights sum to at most 1, a hop can never inflate influence.
 It remains a triage ordering, "look here first", not a probability. For
 rigor, read the per-node contributions and their credible intervals.
 
+One node kind is scored differently. A node's score includes everything its
+parents explain, so an ancestor can never outscore its child, and an
+accumulating stock would always rank above the exit rate or inflow that moved
+it. Such a stock is ranked on what its paths leave to it, the momentum and the
+residual ([Accumulating stocks](#how-rca-decomposes-an-accumulating-stock)).
+
 Only paths that actually carry influence appear: a node no hop ever reached is
 absent from `ranked_causes` entirely (`via` is never `null`), while a node that
 *was* reached and explains nothing stays, scored 0.0, with the child it was
@@ -1004,6 +1018,277 @@ holding onto:
 
 The engine does not currently correct for this (roadmap S15). The practical
 defence is to state your target node and windows before you look.
+
+## Accumulating stocks
+
+A stock (open deals, inventory, active subscribers, customers to date) is a
+level carried from one period to the next. It does not respond to its flows the
+way a regression child responds to a parent; it *integrates* them. Fitting
+`open_deals` as a regression on `leads` asks a level-on-level edge to describe
+an integral, and it cannot: the stock keeps moving after the flows settle, the
+regression's trend absorbs the carry-over, and the stock's own innovation comes
+out large whenever its flows moved. Every canonical fake_companies tree worked
+around this, in writing, before breakdown could say it.
+
+`accumulates:` ([YAML reference](yaml-reference.md#accumulation-stocks-that-change-only-through-their-flows))
+declares the bookkeeping identity instead. Nothing is learned to state it: the
+engine checks it against the data at load, replays it exactly in RCA, and solves
+it for a steady state in what-if.
+
+### The two forms
+
+**Form F (flows)**: `S[t] = S[t-1] + Σ inflows[t] − Σ outflows[t]`. Linear, and
+every path enters the stock one for one. Each inflow and each outflow is a
+separate answer in the decomposition.
+
+**Form R (rate)**: `S[t] = S[t-1] · (1 − h[t]) + Σ inflows[t]`. What leaves is a
+share `h` of what is there, so the exit rate is a parameter of the stock rather
+than a flow beside it. The engine derives `h` and adds it to the tree as its own
+node. In Form R the exit rate is the one specific root for anything that changes
+how long items stay: a stall, a capacity cut, slower turnover.
+
+The accounting is exact in both. What Form R adds is a parameterization: it says
+outflows scale with the stock. That is a modeling choice, a one-compartment
+model of what may really be a multi-stage pipeline. It is still an identity on
+observed series, because `h[t]` is *defined* as `outflow[t] / S[t-1]` and the
+engine checks it.
+
+### Which form to use
+
+| Situation | Declare | Why |
+|---|---|---|
+| Outflows are measured, and the separate flows are the answers you want (new against churned subscriptions, shipments against sell-through) | **Form F** | Each flow is its own row. A planted drop in shipments reads as "shipments", not as a change in a rate. |
+| The mechanism is a duration or a hazard (deals sitting longer, inventory turning slower, a churn rate that moved), and you want one specific root | **Form R** | The exit rate *is* the mechanism. A stall is a fall in `h`, which Form R names in one row; Form F spreads it over every outflow that fell. |
+| Form R, and the outflows are measured | **Form R with `outflows`** | The exit rate is derived from them, so the identity keeps a residual the load check and RCA can measure. Prefer it to the implied form whenever you have the outflows. |
+| Form R, outflows not measured | **Form R, implied** | The exit rate is whatever closes the identity. Convenient, and the stock then has no residual of its own (see below). |
+| The stock is not a period-end level: an average over the period, or a count of everything active *during* it | **Neither** | The identity is about the level at the end of each period. See [When to declare neither](#when-to-declare-neither). |
+| Nothing flows out, ever (customers acquired to date) | **Form F, inflows only** | A pure accumulation. Valid for RCA; what-if refuses it, because it has no steady state. |
+
+Two consequences of the choice are worth knowing before an incident, not
+during one:
+
+- **Form F credits an outflow that only reacted.** When arrivals surge, the
+  stock grows, and a week later more items leave simply because more are there.
+  Form F credits that reaction to the outflow path, with the opposite sign: on
+  a seeded pipeline with arrivals up 40%, the inflow path is +69 against a gap
+  of +26 and the outflow path is −40. Form R reads the same world as the inflow
+  alone (+41 of +26, the exit rate −14.5), because the exits that scale with
+  the stock are inside `h · S[t-1]`.
+- **Form R's exit rate is a mixture.** See the caveats below: an aggregate exit
+  rate moves when the stock's composition moves, even if no item's hazard did.
+  In that same surge the exit rate *rose* (fresh arrivals include more of the
+  fast-leaving kind), which is why it took −14.5 rather than zero.
+
+**The four canonical fake_companies trees, as worked examples** (read-only
+references; the trees themselves are rebuilt in fake_companies, not here):
+
+- **Meridian, `open_deals` → Form R** with `inflows: [leads]`,
+  `exit_rate: deal_exit_rate`, `outflows: [closed_deals]`. The planted
+  `legal_backlog` scenario slows every pipeline stage; the question is "are
+  deals leaving more slowly", which is the exit rate. `closed_deals` is already
+  in the tree (`deals_won + deals_lost`) and the identity closes exactly at day
+  and week grain in every clean world, so the exit rate is derived from it and
+  the residual stays a measured data-quality signal: it breaks only under the
+  two planted data faults.
+- **Bristlecone, `trade_inventory_build` → Form F** with inflows of units
+  shipped and outflows of `pos_units`. The answers wanted are the two flows
+  (did the retailer over-order, or did sell-through drop), and both are
+  measured. Shipments are in cases and the stock in units, so the tree needs a
+  formula node converting `shipped_cases` to units, named as the inflow; the
+  load-time drift check is what catches the units if it is missed.
+- **Alpenglow, `customer_base` → Form F, inflows only.** Customers acquired to
+  date is a running total of new customers with nothing flowing out: a pure
+  accumulation. RCA can then say which inflow moved it, and how much of its gap
+  is momentum (a growing base has a gap with nothing having changed). What-if
+  refuses it by name.
+- **White Cube, `active_subscriptions` → neither, until it is a period-end
+  count.** It is "distinct subscriptions active during the week", a
+  `count_distinct` over daily rows, so a subscription that started and churned
+  inside one week is in the stock and in both flows. With a period-end count it
+  would be **Form R** (churn is a hazard, and `customer_churn_rate` is the story
+  B root) with `outflows: [churned_subscriptions]`. Declared on the current
+  count anyway, the load check names the mismatch and the turnover lands in the
+  residual. Note also that today's `churned_subscriptions` is a formula *child*
+  of `active_subscriptions`; Form F with it as an outflow would be a cycle,
+  which is one more reason Form R fits this stock.
+
+### When to declare neither
+
+The identity holds for a **period-end level**: the stock at the close of each
+period. Three common metrics are stocks in breakdown's `kind` sense (they take
+the last value when resampled) and are not period-end levels:
+
+- an average level over the period (mean daily inventory for the week);
+- a count of entities active at any point in the period (`count_distinct` over
+  daily rows), which is at least the period-end level and differs from it by
+  the period's turnover;
+- a stock reported at a different moment than its flows are cut (a Monday
+  snapshot against Sunday-closing flows).
+
+Declaring `accumulates` on any of them makes the identity miss by the
+difference every period. The load check warns (and names a `count_distinct`
+fold specifically); in Form F and Form R with outflows RCA reports it as
+`unexplained`; in implied Form R it would silently become part of the exit
+rate. If you can, bind the period-end snapshot instead. If you cannot, leave
+the stock as a regression or a source.
+
+### The derived exit rate
+
+The engine derives `h[t]` at load, at the stock's grain:
+
+- with `outflows`: `h[t] = Σ outflows[t] / S[t-1]`;
+- implied: `h[t] = (S[t-1] + Σ inflows[t] − S[t]) / S[t-1]`.
+
+It is a `kind: rate` node whose denominator is the stock **one period back**, so
+its window value is `Σ outflow / Σ S[t-1]`, the share of the stock open at the
+start of each period that left during it. It is undefined in a period that
+opened empty and in the first loaded period (no `S[t-1]`); neither is filled,
+roadmap S21's fit runs through such a period, and a window aggregate drops it.
+It has no parents: Form R declares it exogenous, which is the claim that makes
+it a candidate root.
+
+**What implied costs.** An implied exit rate closes the identity by
+construction, so the stock has no residual: its `unexplained` is `0` with
+`unexplained_status: "definitional"`, and the UI says "none by definition
+(implied exit rate)". Anything that moved the stock outside its declared inflows
+is then *inside* the exit rate: a write-off of 200 deals reads as a one-week
+spike in deals leaving, a CRM sync gap reads as deals leaving or arriving, a
+missing inflow reads as a negative exit rate. The load check counts the periods
+where the implied rate is outside `[0, 1]` and names the worst, which catches
+the large faults and not the small ones. Declare `outflows` whenever you measure
+them; the exit rate is then derived from them and a write-off stays a measured
+residual (on the seeded world, exactly −40 for 40 deals written off in the
+analysis window's first week).
+
+**Three caveats that belong next to any exit rate or steady state:**
+
+- **Little's law holds exactly only at equilibrium or over long intervals.**
+  `S* = Σ inflow / h` is where the stock is heading at these rates (Little,
+  1961). Over a finite window it holds exactly only when the window starts and
+  ends in the same state (Little, 2011). Mid-stall, `S / outflow` is a turnover
+  time, not the duration any real item will have.
+- **An aggregate exit rate is a mixture.** A one-compartment rate moves when the
+  stock's composition moves. In the design's two-class pipeline, after a stall
+  ends and both classes' exit probabilities are back at baseline, the aggregate
+  rate stays 4% to 8% low for weeks, because the stock now holds more slow
+  items. Per-stage stocks, each with its own identity, separate the two; slicing
+  the exit rate by stage answers the same question with less authoring.
+- **Mean age is not cycle time.** The mean age of the items in a stock is
+  length-biased (`E[W²] / 2E[W]` in a stationary system, not `E[W]`), and in a
+  transient it depends on the age mix of recent arrivals: a stall first holds
+  back young items, so mean age *dips* before it climbs. It describes the stock
+  well and is a poor cause. The exit rate is early and specific; age is late and
+  can change sign inside the window.
+
+### How RCA decomposes an accumulating stock
+
+Window-over-window, the gap the engine explains is `mean_analysis(S) −
+mean_reference(S)`. For a stock that is not "about the analysis window": it is
+a tent-weighted sum of the net flows across both windows, rising from 0 to
+`(m−1)/m` over the reference window and falling from 1 to `1/n` over the
+analysis window (design §3.1). So the engine replays the identity instead of
+differencing two means:
+
+1. Start from the stock's measured level at the end of the period **before** the
+   reference window (`accumulation.opening`). That period must exist; the
+   default reference window leaves room for it, and an explicit one that does
+   not is refused by name (the target) or reported `attribution_failed` (any
+   other node).
+2. **Momentum** (`components.momentum`) is the replay with every path held at
+   its reference-window value (an exit rate at its `Σ outflow / Σ S[t-1]`
+   aggregate). It is what the stock would have done anyway, given where it
+   started: in Form R, relaxing toward `Σ inflow / h`; in Form F, the
+   `N̄ · (m + n)/2` of a stock growing at a steady net flow `N̄` with nothing
+   having changed.
+3. **Each path is a Shapley player.** A coalition replays with its members at
+   their actual values and everyone else at baseline; its value is that
+   replay's gap minus momentum. Exact Shapley over the paths gives each one's
+   `contributions` row, with `path` naming its role (`inflow`, `outflow` or
+   `exit_rate`). In Form F the identity is linear, every interaction is zero,
+   and each row is just that path's tent-weighted deviation. In Form R the exit
+   rate multiplies the stock, so inflow and exit rate interact, and Shapley
+   splits the interaction between them.
+4. `momentum + Σ paths` is the replayed gap (`accumulation.replayed_gap`), and
+   `unexplained = gap − replayed gap`: how far the measured stock departs from
+   what its declared flows put there, weighted the way the window means weight
+   it. Measured in Form F and Form R with outflows; zero by definition in
+   implied Form R.
+
+**Players are paths, never periods.** Shapley over `(path, period)` pairs would
+attribute "which week" exactly, at `2^(paths × periods)` cost, and impose a
+convention on cross-period interactions nobody would defend. At most 10 paths
+are allowed (rule 4); the parser refuses an 11th with the intermediate-sum
+remedy.
+
+**Momentum is a component, not a player.** The starting level is not something
+that changed in the window; it is the consequence of flows before it, which the
+reference already contains. Made a player, it would take credit for part of what
+the exit rate did (design §3.3, Appendix A.2). As a component it reads like
+`trend`: real, estimated, and nobody's fault. It is never ranked.
+
+**How to read momentum.** A large momentum means the stock was already moving
+before anything changed in the windows: still filling after an earlier surge,
+still draining after an earlier stall, or growing because inflows exceed
+outflows at steady state. It is a reason to look *earlier* than the reference
+window, not a cause inside it. A momentum near zero says the stock was at rest,
+so the paths account for the whole move.
+
+**Intervals.** The decomposition is exact arithmetic on observed series, like a
+formula node's, and the point estimates are the exact Shapley values. Its
+uncertainty is in the baseline: each path's reference-window value. The interval
+on momentum and on each path comes from resampling the reference periods with
+the same circular block bootstrap every other window uses, jointly across paths.
+A one-period reference withholds every interval under
+`ci_status: degenerate_single_period`.
+
+**The equilibrium block (Form R).** `accumulation.equilibrium` reports, per
+window, the steady state `Σ inflow / h` the stock was relaxing toward, the exit
+rate, and the e-folding time `−1 / ln(1 − h)` periods (about `1/h`). On the
+seeded stall it moves from 151 to 237 while the e-folding time goes from 2.5 to
+4.2 weeks: the target jumps at once, and the stock takes weeks to follow.
+
+**Ranking.** `ranked_causes` scores a node by everything that reached it, so an
+ancestor could never outscore its child, and a stock would always rank above the
+exit rate that moved it. An accumulating stock is therefore ranked on what its
+paths leave to it, its score times `1 − Σ` its paths' hop weights: the momentum
+and the residual, its own. On the seeded stall, with a formula child as the
+target, the exit rate ranks first (0.95) and `open_deals` second (0.03). This
+is the same triage heuristic as before, with the double count removed for this
+one kind of node; it is still not a probability.
+
+**What window-over-window cannot see.** A stall that began in the second half of
+the reference window has already lowered the reference exit rate, so part of it
+is in the baseline and the path's row understates it. Choose the reference from before the incident. Innovation-mode
+RCA (`knowledge/innovation_rca_design.md`) will read a stock's departure against
+its forecast instead; accumulation in that mode is design phase 4, not built.
+
+**The residual fit.** `POST /analyze` on an accumulating stock fits its
+identity's residual the way it fits a fetched formula's (`fitted_quantity:
+formula_residual`), so a standing mismatch lands in the level and a sudden one
+in the departure. An implied Form R stock has no residual and is refused with
+that reason. RCA never needs this fit.
+
+### What-if: the steady state
+
+A what-if is steady-state. For a Form R stock the steady state is Little's law,
+`S* = Σ inflow / h`, and a sustained change moves it from one equilibrium to the
+other: cutting the exit rate 20% raises `S*` by 25%. The node's `steady_state`
+block carries both equilibria, both exit rates and, per equilibrium, the
+e-folding time and `periods_to_95pct` (`ln 20 ≈ 3` e-folding times), and a
+`time_to_equilibrium` warning says it in words. The delta is equilibrium to
+equilibrium; the observed baseline beside it need not be an equilibrium.
+
+That time is part of the answer. Open deals turning over every five weeks
+settle in about fifteen weeks; a subscriber base churning 2% a month has an
+e-folding time of about four years, and a steady state that far off describes a
+business nobody will see this year.
+
+A **Form F** stock has no steady state: with no exit rate pulling it back, a
+sustained change in its net flow adds the same amount every period without
+limit. A scenario that moves any of its flows is refused by name, with the
+remedy (intervene on the stock itself, or declare an exit rate if what leaves
+is a share of what is there). Pinning the stock itself is a do-operator on a
+level and is allowed.
 
 ## Reading cold-start output
 

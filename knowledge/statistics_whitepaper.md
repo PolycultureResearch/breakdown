@@ -3,7 +3,7 @@
 **A white paper on the models behind Bayesian metric trees, why each was chosen,
 and where each one stops being trustworthy.**
 
-> **Written:** 2026-08-04 · **Last updated:** 2026-11-24 ·
+> **Written:** 2026-08-04 · **Last updated:** 2026-11-30 ·
 > **Engine version:** 0.3.1
 >
 > **This is a living document.** The assessment in §3 and the improvements in §4
@@ -714,6 +714,60 @@ would produce one:
 
 ---
 
+### 2.11 Accumulation identities: stocks that integrate their flows
+
+**Where it is used.** A `kind: stock` that declares `accumulates:` (roadmap
+S26, shipped 2026-11-30): RCA replays it, what-if solves it for a steady
+state, the loader checks it.
+
+**What it is.** A bookkeeping identity rather than a regression. Form F:
+`S[t] = S[t-1] + Σ in[t] − Σ out[t]`. Form R:
+`S[t] = S[t-1](1 − h[t]) + Σ in[t]`, a one-compartment model in which what
+leaves is a share `h` of what is there; `h` is derived by the engine, from
+declared outflows (`Σ out / S[t-1]`, which keeps a measurable residual) or
+implied from the stock (which closes the identity by construction). A tree
+with these identities is a two-slice dynamic Bayesian network whose
+self-transitions are exact for the declared stocks (Dean & Kanazawa, 1989;
+Murphy, 2002), and the construction is system dynamics' founding one: a stock
+changes only through its flows, and policy acts on rates (Forrester, 1961;
+Sterman, 2000).
+
+**The window decomposition.** A stock's window-mean gap is a tent-weighted
+sum of its net flows across both windows, weights rising over the reference
+and falling over the analysis window
+([design](time_and_correlated_causes_design.md) §3.1). RCA therefore replays
+the identity from the level before the reference window: **momentum** (every
+path at its reference value) is a component, never a player, because the
+starting level is the consequence of flows the reference already contains;
+each path is a player in an exact Shapley value (Shapley, 1953) over replays
+— paths, never periods, since `2^(paths × periods)` is not a cost and imposes
+a convention on cross-period interactions nobody would defend. Form F is
+linear, so every interaction is zero. Uncertainty is in the baseline, and the
+interval comes from the same circular block bootstrap of the reference
+periods (§2.5). The point estimates are exact, as on a formula node (§2.3).
+
+**The steady state.** Form R's equilibrium is Little's law,
+`S* = Σ in / h` (Little, 1961), approached with an e-folding time of
+`−1 / ln(1 − h)` periods. That replaces §2.6's "a lagged effect still fully
+arrives eventually" with how long it takes, for a stock; a Form F stock has no
+steady state and a scenario through one is refused.
+
+**Limitations.**
+
+- **Little's law is exact only at equilibrium or over long intervals**
+  (Little, 2011). Mid-transient, `S*` is where the stock is heading.
+- **An aggregate exit rate is a mixture.** It moves when the stock's
+  composition moves, with no item's hazard changing; per-stage stocks separate
+  the two.
+- **An implied exit rate absorbs every fault.** A write-off, a migration or a
+  sync gap moves the stock outside its declared inflows and lands in `h`; only
+  faults large enough to push `h` outside `[0, 1]` are named at load.
+- **Window-over-window cannot see a departure that began inside the
+  reference window**; the baseline already contains part of it. Innovation
+  mode, which reads a departure against a forecast, is the design's phase 4.
+- **The identity needs a period-end level in one unit.** The parser can
+  check neither; the load-time drift check is the guard.
+
 ## 3. How rigorous is breakdown today?
 
 An honest assessment, in the spirit of the fourth commitment.
@@ -1082,6 +1136,16 @@ review of the engine, docs and tests conducted 2026-08-05 against 0.1.0.
    published the share the tree withholds. C30 moved the scale-relative test
    into `engine/stats.py` and every gap test in the engine now goes through
    it.
+   **Amendment (2026-11-30, roadmap S26):** a node's score includes everything
+   its parents explain, so an ancestor can never outscore its child, and the
+   fake_companies phase-0 runs showed the consequence: a parent of
+   `open_deals` with the largest contribution and an interval clear of zero
+   still ranked below `open_deals` every time. For an **accumulating stock**
+   that is wrong by construction (the stock integrates its flows; it cannot be
+   a cause of what its exit rate did), so such a stock is now scored on what
+   its paths leave to it, its score times `1 − Σ` its paths' hop weights. The
+   same double count exists for every intermediate node and is not fixed by
+   this; it is S12's question.
    **One correction this paper owes its own reader**, because the entry above
    framed the defect as a near-zero-gap edge case and that framing was too
    narrow: it was reproduced on the **bundled demo tree**, over an ordinary
@@ -1336,6 +1400,7 @@ scheduled start.
 | S23 | Reference-window sensitivity — the uncertainty the bootstrap never sees | ✅ closed 2026-09-14 |
 | S24 | Known, dated interventions — a declared step/pulse term in the fit | ✅ closed 2026-09-21 |
 | S25 | Integrate the local level out with a Kalman filter | ✅ closed 2026-09-30 |
+| S26 | Accumulation identities (Form F, Form R, steady state) | ✅ shipped 2026-11-30 (window-over-window; innovation mode is design phase 4) |
 | 3.4 | Counterfactual RCA (Horizon 3, not the S track) | ○ open |
 
 Below, the reasoning behind each — ordered by value per unit of effort.
@@ -1870,6 +1935,22 @@ likelihood masking becomes the filter skipping an update (shipped that way
 likelihoods only: a node declaring one of S20's likelihoods keeps the explicit
 latent, and S8's slope is marginalized alongside the level.
 
+**Accumulation identities** — `S26`, ✅ shipped 2026-11-30
+([`time_and_correlated_causes_design.md`](time_and_correlated_causes_design.md)
+§3.1–3.4, §3.8; account in [roadmap_log S26](roadmap_log.md#s26)).
+Not a weakness this paper had named, and that is the finding: every canonical
+fake_companies tree had a stock, and every author worked around the engine's
+inability to say a stock changes only through its flows (a loose trend "carrying
+last week's balance", a stock made a source because "an edge is level on level,
+not an integral"). §2.11 describes what shipped. Measured on the seeded
+two-class pipeline: a planted stall (exit probabilities ÷ 1.6) ranks the exit
+rate first under Form R with +44.2 [43.1, 45.1] of a +42.9 gap and momentum
+−0.56 [−1.24, −0.02]; a planted 40% arrival surge ranks the inflow first,
++40.6 of +25.6 with the exit rate −14.5 (it rose, a composition effect); a
+write-off of 40 outside the flows is a measured `unexplained` of exactly −40
+under Form F. Not built: innovation mode (phase 4), onset posteriors (5), cause
+groups (6), and the accrual curve's own route.
+
 ### 4.3 Explainability
 
 These do not add rigor; they add the ability to *see* it, which is often what
@@ -1937,6 +2018,7 @@ Newest first. Material changes only — typo and wording fixes are not logged.
 
 | Date | Change |
 |---|---|
+| 2026-11-30 | **S26 shipped: accumulation identities.** A stock may declare `accumulates:` in Form F (inflows, outflows) or Form R (inflows and an exit rate the engine derives); new §2.11 covers the identity, the window decomposition (momentum as a component, exact Shapley over paths, never periods), Little's-law steady state in what-if, and their limits. §3.2 #8 gains a dated amendment: an accumulating stock is ranked on what its paths leave to it, so the exit rate that moved it can outrank it. §4's table and §4.2 add S26. No §3.2 weakness covered stocks, so none changes status. |
 | 2026-11-24 | **S21 shipped: a node is fitted through its undefined periods instead of being refused.** §2's account of roadmap 1.11 carries a dated amendment to consequence *(ii)*, which said the fit refuses. §4's table moves S21 to closed, and the §4.2 entry gains what shipped: the filter skips the update, the explicit latent masks its likelihood, the two agree within MC error, the floor counts observed periods, the observed count rides every surface without moving `fit_quality`, a parent's undefined period masks the child's, and a measured-not-statistical cap refuses past half. The S25 note's "(still open)" is resolved. No §3.2 weakness cited S21, so none changes. |
 | 2026-11-24 | **Two per-node opt-ins to the model: a slope in the trend (roadmap S8, shipped) and a non-Gaussian likelihood (S20, first half).** §2.1 gains a note on what each changes and where each is refused; §3.2 #11 moves to partially addressed, with the measured reason the flat level stays the default (a slope is wrong on rates); §4's table, the §4.2 entries for S8 and S20, and the S25 note say what shipped and what is still open. S20 stays open for the zero-inflated variant, intermittent currency and naming the likelihood on the payload. |
 | 2026-11-23 | **A stock fetched at a coarse grain was summed over each period (roadmap C66).** §2.9's "stock takes the last value" carries a dated correction: it held where breakdown resampled, and not where the provider aggregated a node's own series, which a weekly `SUM` over daily snapshots made about 7x the level. Not a §3.2 weakness — a data-boundary defect, now refused at load (by name, with remedies) or warned about where the provider's definitions are not visible. |
@@ -1998,11 +2080,16 @@ Annals of Applied Statistics*, 9(1), 247–274.
 Cinelli, C., Forney, A., & Pearl, J. (2022). A crash course in good and bad
 controls. *Sociological Methods & Research.*
 
+Dean, T., & Kanazawa, K. (1989). A model for reasoning about persistence and
+causation. *Computational Intelligence*, 5(2), 142–150.
+
 Durbin, J., & Koopman, S. J. (2002). A simple and efficient simulation
 smoother for state space time series analysis. *Biometrika*, 89(3), 603–616.
 
 Durbin, J., & Koopman, S. J. (2012). *Time Series Analysis by State Space
 Methods* (2nd ed.). Oxford University Press.
+
+Forrester, J. W. (1961). *Industrial Dynamics.* MIT Press.
 
 Gabry, J., Simpson, D., Vehtari, A., Betancourt, M., & Gelman, A. (2019).
 Visualization in Bayesian workflow. *Journal of the Royal Statistical Society:
@@ -2043,8 +2130,17 @@ observations. *The Annals of Statistics*, 17(3), 1217–1241.
 
 Lahiri, S. N. (2003). *Resampling Methods for Dependent Data.* Springer.
 
+Little, J. D. C. (1961). A proof for the queuing formula L = λW. *Operations
+Research*, 9(3), 383–387.
+
+Little, J. D. C. (2011). Little's law as viewed on its 50th anniversary.
+*Operations Research*, 59(3), 536–549.
+
 Lundberg, S. M., & Lee, S.-I. (2017). A unified approach to interpreting model
 predictions. *Advances in Neural Information Processing Systems*, 30.
+
+Murphy, K. P. (2002). *Dynamic Bayesian Networks: Representation, Inference
+and Learning.* PhD thesis, University of California, Berkeley.
 
 Neal, R. M. (2003). Slice sampling. *The Annals of Statistics*, 31(3), 705–767.
 
@@ -2084,6 +2180,9 @@ unified framework based on the Shapley value. *Journal of Economic Inequality*,
 Simpson, D., Rue, H., Riebler, A., Martins, T. G., & Sørbye, S. H. (2017).
 Penalising model component complexity: A principled, practical approach to
 constructing priors. *Statistical Science*, 32(1), 1–28.
+
+Sterman, J. D. (2000). *Business Dynamics: Systems Thinking and Modeling for a
+Complex World.* McGraw-Hill.
 
 Talts, S., Betancourt, M., Simpson, D., Vehtari, A., & Gelman, A. (2018).
 Validating Bayesian inference algorithms with simulation-based calibration.

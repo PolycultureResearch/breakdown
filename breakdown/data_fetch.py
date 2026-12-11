@@ -1353,6 +1353,46 @@ class MockDataFetcher(BaseDataFetcher):
         # Seeded deterministically per metric — no global state mutation
         return np.random.default_rng(seed=sum(ord(c) for c in metric_name) % (2**32))
 
+    def _mock_accumulation(self, defn, arrs, series, grain, idx, gen_leaf) -> np.ndarray:
+        """An accumulating stock that obeys its own identity (roadmap S26), so a
+        mock tree loads without the identity check warning about a mock that
+        ignored it.
+
+        Form F, and Form R with declared outflows whose series are already
+        generated, replay `S[t] = S[t-1] + Σ in − Σ out` from a starting level
+        high enough that the stock never goes negative. Form R otherwise
+        replays `S[t] = S[t-1](1 − h[t]) + Σ in` with the mock's exit rate
+        held to a plausible band, starting at its equilibrium; the exit rate
+        the engine derives back from the stock is then the one used here.
+        """
+        acc = defn.accumulates
+        inflow = sum((arrs[p] for p in acc.inflows), np.zeros(len(idx)))
+        outflows = list(acc.outflows)
+        for o in outflows:
+            if o not in series and not list(self.dag.predecessors(o)):
+                gen_leaf(o)
+        if acc.exit_rate is None or (outflows and all(o in series for o in outflows)):
+            out = sum(
+                (
+                    arrs[o]
+                    if o in arrs
+                    else self._parent_at_grain(o, series[o], grain).reindex(idx).to_numpy()
+                    for o in outflows
+                ),
+                np.zeros(len(idx)),
+            )
+            net = inflow - out
+            path = np.cumsum(net)
+            start = max(10.0 * float(np.abs(inflow).mean() or 1.0), -float(path.min()) + 1.0)
+            return start + path
+        h = np.clip(arrs[acc.exit_rate], 0.05, 0.6)
+        level = float(inflow[0] / h[0]) if h[0] else float(inflow[0])
+        vals = np.empty(len(idx))
+        for t in range(len(idx)):
+            level = level * (1.0 - h[t]) + inflow[t]
+            vals[t] = level
+        return vals
+
     def _parent_at_grain(self, parent: str, series: pd.Series, grain: str) -> pd.Series:
         """A parent's series aggregated up to `grain` by the parent's kind."""
         pdefn = self.dag.nodes[parent]["definition"]
@@ -1503,7 +1543,9 @@ class MockDataFetcher(BaseDataFetcher):
                 n = len(idx)
                 arrs = {p: aligned[p].loc[idx].to_numpy() for p in parents}
 
-                if defn.formula:
+                if getattr(defn, "accumulates", None) is not None:
+                    vals = self._mock_accumulation(defn, arrs, series, grain, idx, gen_leaf)
+                elif defn.formula:
                     # Cohort-aligned lagged identities: shift each lagged
                     # parent back, edge-padding with its first value.
                     shifted = {}

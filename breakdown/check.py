@@ -144,7 +144,8 @@ def run_check(path: str, default_tree: Optional[str] = None) -> List[CheckResult
             continue
         results.append(CheckResult.ok(f"tree '{tree_id}'", _summary(tree)))
         # Serve logs the same sentence and starts (`refuse_stock_period_folds`).
-        for line in stock_period_problems(tree.parser.config).unverified:
+        folds = stock_period_problems(tree.parser.config)
+        for line in folds.unverified + folds.accumulation_mismatches:
             results.append(CheckResult.warn(f"tree '{tree_id}' stock period", line))
         # Serve starts with a warning here; doctor fails. This command sits
         # with serve on the exit code and with doctor on saying it out loud.

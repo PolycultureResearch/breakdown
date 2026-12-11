@@ -25,6 +25,27 @@ its notes never listed it at all.)
 
 ### Added
 
+- **Stocks that accumulate their flows** (roadmap S26). A `kind: stock` may
+  declare `accumulates:`, either `{inflows, outflows}` (Form F: the stock gains
+  its inflows and loses its outflows) or `{inflows, exit_rate}` (Form R: what
+  leaves is a share of what is there). In Form R the engine derives the exit
+  rate, from declared `outflows` when you give them or implied from the stock
+  otherwise, and adds it to the tree as its own node. The identity is checked
+  at load with the worst periods named. RCA replays it: the stock's gap splits
+  into **momentum** (what it would have done with its flows unchanged, a
+  component like trend) and an exact Shapley value per flow or exit rate, and
+  the stock is ranked on what its flows leave to it, so a stall ranks the exit
+  rate above the stock it drains. What-if moves a Form R stock to its
+  Little's-law steady state and says how long it takes to get there, and
+  refuses a scenario through a Form F stock, which has none. New payload
+  fields: `accumulation`, `components.momentum` and `contributions[].path` on
+  an RCA node (`attribution_method: "accumulation"`); `steady_state` and a
+  `time_to_equilibrium` warning on a what-if node; `accumulates` and
+  `exit_rate_of` in definitions (`/dag`, MCP `get_tree`, `explain_metric`).
+  Additive: a tree that does not declare `accumulates` loads and answers
+  exactly as before. See `docs/model.md`, "Accumulating stocks", for which
+  form to choose.
+
 - **A trend with a slope, per node** (roadmap S8). `trend: {kind:
   local_linear}` (with an optional `slope_sigma`) gives a metric that grows
   on its own a forecast that keeps growing, instead of its last level. Opt-in:
