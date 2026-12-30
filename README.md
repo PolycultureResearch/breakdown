@@ -88,6 +88,10 @@ applying the right decomposition to each:
 - a learned edge (declared `parents`, no formula) is decomposed through its
   fitted **BSTS posterior**, so each parent's contribution carries a credible
   interval rather than a point estimate;
+- a stock that declares `accumulates:` (open deals, inventory, customers) is
+  the identity of its flows, so its gap is split **exactly** too: into
+  momentum, what it would have done with its flows unchanged, and a Shapley
+  share for each flow or exit rate;
 - whatever the modeled parents don't account for is reported as
   **`unexplained`** — a first-class finding, not a residual swept under a rug.
 
@@ -186,7 +190,8 @@ an hour, no credentials required. The rest of this section is the short version.
 A tree is one YAML file: a `provider` block saying where the numbers come from,
 and a list of `metrics`. Every metric needs a `name` and a `source`; `parents`
 are what make it a tree, and whether an edge is **learned** or **exact** is
-decided by whether the child carries a `formula`.
+decided by whether the child carries a `formula` (or, for a stock fed by its
+flows, `accumulates:`).
 
 ```yaml
 metrics:
@@ -206,7 +211,8 @@ metrics:
 ```
 
 That shape carries a first tree a long way. Everything else the parser accepts —
-priors and declared signs, seasonality, lags, mixed grains and kinds, the
+priors and declared signs, seasonality, lags, mixed grains and kinds, stocks
+that accumulate their flows, the
 dimensions a gap can be sliced by, display format, cold-start beliefs, and the
 full `provider` and `tree` blocks — is in the **[YAML
 reference](https://github.com/PolycultureResearch/breakdown/blob/main/docs/yaml-reference.md)**,
